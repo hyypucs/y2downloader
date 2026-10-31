@@ -57,25 +57,41 @@ fi
 # project:
 #   1. ./gradlew (its distributions live in the shared ~/.gradle cache)
 #   2. $GRADLE_HOME when set
-#   3. the shared wrapper cache ~/.gradle/wrapper/dists
-#   4. a gradle on PATH (e.g. Homebrew)
-#   5. a shared install under ~/.local/gradle — downloaded once, there,
-#      and reused by every project on this Mac.
-GRADLE_VERSION="8.9"
+#   3. the newest compatible Gradle already present in the shared
+#      locations (~/.local/gradle installs and the ~/.gradle wrapper
+#      cache). Compatible with this project's AGP means 8.x, >= 8.9.
+#   4. a gradle on PATH (e.g. Homebrew), when its version is compatible
+#   5. a shared install under ~/.local/gradle — the version below is
+#      downloaded once, there, and reused by every project on this Mac.
+GRADLE_VERSION="8.10.2"
 GRADLE=""
 if [ -f "gradle/wrapper/gradle-wrapper.jar" ] && [ -x "./gradlew" ]; then
   GRADLE="./gradlew"
 elif [ -n "${GRADLE_HOME:-}" ] && [ -x "${GRADLE_HOME}/bin/gradle" ]; then
   GRADLE="${GRADLE_HOME}/bin/gradle"
 else
-  for cand in "$HOME"/.gradle/wrapper/dists/gradle-"${GRADLE_VERSION}"-bin/*/gradle-"${GRADLE_VERSION}"/bin/gradle; do
-    if [ -x "$cand" ]; then
-      GRADLE="$cand"
-      break
+  best=""
+  best_path=""
+  for d in "$HOME"/.local/gradle/gradle-8.* "$HOME"/.gradle/wrapper/dists/gradle-8.*-bin/*/gradle-8.*; do
+    [ -x "$d/bin/gradle" ] || continue
+    v="${d##*gradle-}"
+    minor="${v#8.}"
+    minor="${minor%%.*}"
+    case "$minor" in '' | *[!0-9]*) continue ;; esac
+    [ "$minor" -ge 9 ] || continue
+    if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$v" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$v" ]; then
+      best="$v"
+      best_path="$d/bin/gradle"
     fi
   done
+  if [ -n "$best_path" ]; then
+    GRADLE="$best_path"
+  fi
   if [ -z "$GRADLE" ] && command -v gradle >/dev/null 2>&1; then
-    GRADLE="gradle"
+    pv="$(gradle --version 2>/dev/null | awk '/^Gradle / {print $2; exit}')"
+    case "$pv" in
+      8.9* | 8.1[0-9]* | 8.[2-9][0-9]*) GRADLE="gradle" ;;
+    esac
   fi
   if [ -z "$GRADLE" ]; then
     SHARED_GRADLE="$HOME/.local/gradle/gradle-${GRADLE_VERSION}"

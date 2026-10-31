@@ -51,9 +51,10 @@
 
 `build.sh`는 빌드 도구를 프로젝트 안이 아니라 **맥 공용 위치**에서 찾는다.
 JDK는 Android Studio 번들 JBR(없으면 macOS `java_home`), Gradle은
-`./gradlew` → `$GRADLE_HOME` → 공용 래퍼 캐시(`~/.gradle/wrapper/dists`) →
-PATH의 `gradle` 순으로 찾고, 어디에도 없으면 공용 위치
-`~/.local/gradle/`에 한 번만 내려받아 모든 프로젝트가 함께 쓴다.
+`./gradlew` → `$GRADLE_HOME` → 공용 위치에 이미 있는 호환 버전
+(8.9 이상 8.x) 중 가장 최신 → PATH의 `gradle` 순으로 찾고,
+어디에도 없으면 공용 위치 `~/.local/gradle/`에 **8.10.2**를 한 번만
+내려받아 모든 프로젝트가 함께 쓴다.
 Android Studio에서 그냥 열어도 된다.
 
 ### 릴리스 서명
