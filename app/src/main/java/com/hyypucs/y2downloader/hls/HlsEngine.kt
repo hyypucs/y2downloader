@@ -27,9 +27,9 @@ data class Variant(
     val audioGroup: String?,
 )
 
-private data class RawKey(val uri: String?, val ivHex: String?)
+data class RawKey(val uri: String?, val ivHex: String?)
 
-private data class MediaPlaylist(
+data class MediaPlaylist(
     val segments: List<String>,
     val keys: List<RawKey?>,
     val initSegment: String?,
@@ -216,9 +216,9 @@ object HlsEngine {
             for (k in media.keys) {
                 val uri = k?.uri ?: continue
                 if (uri !in keyCache) {
-                    val kb = fetchBytes(uri, info)
-                    if (kb.size != 16) throw HlsException("AES 키 길이가 올바르지 않습니다")
-                    keyCache[uri] = kb
+                    // Plain endpoints return the raw 16-byte key; some
+                    // wrap it in an obfuscated JSON envelope (see L7Key).
+                    keyCache[uri] = L7Key.resolveKeyBytes(fetchBytes(uri, info))
                 }
             }
         }
