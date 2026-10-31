@@ -80,5 +80,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.webkit:webkit:1.12.1")
+    // Chrome's network stack (via Play services): some CDNs gate on
+    // the TLS fingerprint and reset every non-Chrome client.
+    implementation("com.google.android.gms:play-services-cronet:18.1.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

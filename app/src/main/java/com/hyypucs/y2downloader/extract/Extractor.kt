@@ -8,6 +8,7 @@ import android.webkit.WebViewClient
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.hyypucs.y2downloader.core.CronetHttp
 import com.hyypucs.y2downloader.core.Http
 import com.hyypucs.y2downloader.core.StreamInfo
 import com.hyypucs.y2downloader.core.Titles
@@ -120,7 +121,7 @@ class Extractor(private val webViewProvider: () -> WebView?) {
      * player page itself could not be fetched over plain HTTP, and
      * (null, null) when the page does not use this pattern.
      */
-    private fun bunnySessionChain(html: String, pageUrl: String): Pair<StreamInfo?, String?> {
+    private suspend fun bunnySessionChain(html: String, pageUrl: String): Pair<StreamInfo?, String?> {
         val m = Regex("""data-session1="([^"]+)"""").find(html) ?: return null to null
         val sessionJson = m.groupValues[1].replace("&quot;", "\"")
         runCatching { JSONObject(sessionJson) }.getOrNull() ?: return null to null
@@ -146,17 +147,32 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         }
         val sep = if (playerUrl.contains('?')) "&" else "?"
         val signed = playerUrl + sep + "t=" + resp.optString("t") + "&sig=" + resp.optString("sig")
-        // The player host resets plain HTTP clients (non-browser TLS)
-        // on sight; the config has to be read inside a real browser.
-        // Retry once, then return the signed URL: the WebView stage
-        // uses its host to protect the embedded player (sessionHost).
+        // The player host resets plain HTTP clients (non-Chrome TLS)
+        // on sight. Chrome's own stack (Cronet) carries the genuine
+        // fingerprint and passes the gate, so it goes first; the
+        // plain client is the fallback for providers without Cronet.
+        // If both fail, return the signed URL: the WebView stage uses
+        // its host to protect the embedded player (sessionHost).
         var playerHtml: String? = null
-        for (attempt in 1..2) {
+        if (CronetHttp.available()) {
             playerHtml = runCatching {
-                Http.client.newCall(Http.request(signed, referer = pageUrl))
-                    .execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+                CronetHttp.getString(
+                    signed,
+                    mapOf(
+                        "User-Agent" to Http.BROWSER_UA,
+                        "Referer" to pageUrl,
+                    ),
+                )
             }.getOrNull()
-            if (playerHtml != null) break
+        }
+        if (playerHtml == null) {
+            for (attempt in 1..2) {
+                playerHtml = runCatching {
+                    Http.client.newCall(Http.request(signed, referer = pageUrl))
+                        .execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+                }.getOrNull()
+                if (playerHtml != null) break
+            }
         }
         playerHtml ?: return null to signed
         val cfgM = Regex(

@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import com.hyypucs.y2downloader.MainActivity
+import com.hyypucs.y2downloader.core.CronetHttp
 import com.hyypucs.y2downloader.core.DownloadCenter
 import com.hyypucs.y2downloader.core.StorageHelper
 import com.hyypucs.y2downloader.core.TaskPhase
@@ -43,6 +44,12 @@ class DownloadService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        // Downloads may run without the UI process having inited it.
+        CronetHttp.init(this)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {

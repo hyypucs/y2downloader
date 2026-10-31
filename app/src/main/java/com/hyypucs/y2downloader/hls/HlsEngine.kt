@@ -1,5 +1,6 @@
 package com.hyypucs.y2downloader.hls
 
+import com.hyypucs.y2downloader.core.CronetHttp
 import com.hyypucs.y2downloader.core.Http
 import com.hyypucs.y2downloader.core.StreamInfo
 import kotlinx.coroutines.CancellationException
@@ -142,14 +143,26 @@ object HlsEngine {
 
     // ---------- HTTP helpers ----------
 
-    private fun fetchBytes(url: String, info: StreamInfo): ByteArray {
-        Http.client.newCall(Http.request(url, info)).execute().use { resp ->
-            if (!resp.isSuccessful) throw HlsException("HTTP ${resp.code}: $url")
-            return resp.body?.bytes() ?: throw HlsException("빈 응답: $url")
+    private suspend fun fetchBytes(url: String, info: StreamInfo): ByteArray {
+        try {
+            return Http.client.newCall(Http.request(url, info)).execute().use { resp ->
+                if (!resp.isSuccessful) throw HlsException("HTTP ${resp.code}: $url")
+                resp.body?.bytes() ?: throw HlsException("빈 응답: $url")
+            }
+        } catch (e: java.io.IOException) {
+            // Transport-level failure (reset/stall): some CDNs gate on
+            // the TLS fingerprint and only let Chrome through — retry
+            // once over Chrome's own stack when it is available.
+            if (!CronetHttp.available()) throw e
+            try {
+                return CronetHttp.get(url, CronetHttp.headers(info))
+            } catch (se: CronetHttp.HttpStatusException) {
+                throw HlsException("HTTP ${se.status}: $url")
+            }
         }
     }
 
-    private fun fetchText(url: String, info: StreamInfo): String =
+    private suspend fun fetchText(url: String, info: StreamInfo): String =
         fetchBytes(url, info).toString(Charsets.UTF_8)
 
     // ---------- crypto ----------
@@ -292,17 +305,27 @@ object HlsEngine {
                         for (attempt in 1..3) {
                             try {
                                 val part = File(job.outFile.path + ".part")
-                                Http.client.newCall(Http.request(job.url, info)).execute()
-                                    .use { resp ->
-                                        if (!resp.isSuccessful) {
-                                            throw HlsException("HTTP ${resp.code}")
+                                try {
+                                    Http.client.newCall(Http.request(job.url, info)).execute()
+                                        .use { resp ->
+                                            if (!resp.isSuccessful) {
+                                                throw HlsException("HTTP ${resp.code}")
+                                            }
+                                            val body = resp.body
+                                                ?: throw HlsException("빈 세그먼트")
+                                            part.outputStream().use { out ->
+                                                body.byteStream().copyTo(out, 256 * 1024)
+                                            }
                                         }
-                                        val body = resp.body
-                                            ?: throw HlsException("빈 세그먼트")
-                                        part.outputStream().use { out ->
-                                            body.byteStream().copyTo(out, 256 * 1024)
-                                        }
-                                    }
+                                } catch (e: java.io.IOException) {
+                                    // Same TLS-gate fallback as fetchBytes:
+                                    // segments come from the gated CDN too.
+                                    if (!CronetHttp.available()) throw e
+                                    part.delete()
+                                    part.writeBytes(
+                                        CronetHttp.get(job.url, CronetHttp.headers(info)),
+                                    )
+                                }
                                 var data = part.readBytes()
                                 if (job.keyBytes != null && job.iv != null) {
                                     data = decrypt(data, job.keyBytes, job.iv)

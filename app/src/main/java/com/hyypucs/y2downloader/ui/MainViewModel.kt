@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.hyypucs.y2downloader.core.CronetHttp
 import com.hyypucs.y2downloader.core.DownloadCenter
 import com.hyypucs.y2downloader.core.DownloadTask
 import com.hyypucs.y2downloader.core.StorageHelper
@@ -40,6 +41,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var webViewRef: java.lang.ref.WeakReference<WebView>? = null
     private val extractor = Extractor { webViewRef?.get() }
     private val extractionJobs = mutableMapOf<String, Job>()
+
+    init {
+        // Chrome network stack for TLS-fingerprint-gated CDNs.
+        CronetHttp.init(app)
+    }
 
     fun attachWebView(wv: WebView?) {
         webViewRef = wv?.let { java.lang.ref.WeakReference(it) }
