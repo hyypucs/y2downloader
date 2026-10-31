@@ -21,6 +21,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
@@ -77,8 +78,9 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             // the same chain the web service uses. Best-effort — any
             // failure falls through to the WebView stages. When only
             // the player-page fetch fails (some player hosts reset
-            // plain HTTP clients), the signed player URL is handed to
-            // the WebView stage as a priority load instead.
+            // plain HTTP clients), the signed player URL still tells
+            // the WebView stage which host is the session player, so
+            // it is never promoted out of its iframe there.
             val chain = withContext(Dispatchers.IO) { bunnySessionChain(html, pageUrl) }
             chain.first?.let { return it.copy(title = fallbackTitle) }
             priorityPlayerUrl = chain.second
@@ -145,9 +147,9 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         val sep = if (playerUrl.contains('?')) "&" else "?"
         val signed = playerUrl + sep + "t=" + resp.optString("t") + "&sig=" + resp.optString("sig")
         // The player host resets plain HTTP clients (non-browser TLS)
-        // on sight; a browser stack is needed for this page. Retry
-        // once, then hand the signed URL to the WebView stage, which
-        // loads it as a real browser and reads the config there.
+        // on sight; the config has to be read inside a real browser.
+        // Retry once, then return the signed URL: the WebView stage
+        // uses its host to protect the embedded player (sessionHost).
         var playerHtml: String? = null
         for (attempt in 1..2) {
             playerHtml = runCatching {
@@ -210,6 +212,16 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         val captured = AtomicReference<String?>(null)
         val pageLoaded = AtomicReference(false)
         val mainFrameError = AtomicReference<String?>(null)
+        val lastNavUrl = AtomicReference<String?>(null)
+        val navCount = AtomicInteger(0)
+        // Host of the session-chain player (when the static stage found
+        // one). That player only works embedded in its page: opened as
+        // a top page it bounces (error page, then a reload loop), so
+        // the promotion step below must never lift it out of its
+        // iframe — the document-start hook reads its config in-frame.
+        val sessionHost = priorityUrl?.let {
+            runCatching { java.net.URI(it).host }.getOrNull()
+        }
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -292,8 +304,22 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                 return null
             }
 
+            override fun onPageStarted(
+                view: WebView,
+                url: String,
+                favicon: android.graphics.Bitmap?,
+            ) {
+                if (url == lastNavUrl.get()) {
+                    navCount.incrementAndGet()
+                } else {
+                    lastNavUrl.set(url)
+                    navCount.set(1)
+                }
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 pageLoaded.set(true)
+                mainFrameError.set(null)
             }
 
             override fun onReceivedError(
@@ -308,11 +334,7 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                 }
             }
         }
-        // A signed player URL from the session chain goes first: its
-        // config lives in the top frame there, readable by the probe.
-        // If it will not load, the loop falls back to the page itself.
-        var onPriorityPage = priorityUrl != null
-        webView.loadUrl(priorityUrl ?: startUrl)
+        webView.loadUrl(startUrl)
 
         val hookJs = """
             (function(){ if (window.__y2hook) return; window.__y2hook = 1; window.__y2cap = [];
@@ -352,15 +374,16 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                     if (stream == null) injected.get()?.let { stream = it }
                     if (stream == null && polls >= 10) injectedVid.get()?.let { stream = it }
                     if (stream == null) {
+                        if (navCount.get() >= 8) {
+                            // The same page keeps restarting its load:
+                            // it is bouncing us (anti-embed checks,
+                            // challenge loops). Polling will not fix it.
+                            throw ExtractException(
+                                "페이지가 계속 새로고침되어 동영상을 찾을 수 없습니다.",
+                            )
+                        }
                         val err = mainFrameError.get()
-                        if (err != null && onPriorityPage) {
-                            // The signed player page would not load on
-                            // its own; continue with the page itself.
-                            onPriorityPage = false
-                            mainFrameError.set(null)
-                            onPhase("페이지에서 동영상 찾는 중…")
-                            webView.loadUrl(startUrl)
-                        } else if (err != null && topLoaded) {
+                        if (err != null && topLoaded) {
                             // The promoted player page refused to load;
                             // go back and keep sniffing on the page
                             // instead of polling an error page.
@@ -374,11 +397,6 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                                     "페이지를 열 수 없습니다. 네트워크 상태나 사이트 차단을 확인해 주세요.",
                                 )
                             }
-                        }
-                        if (onPriorityPage && polls >= 15) {
-                            onPriorityPage = false
-                            onPhase("페이지에서 동영상 찾는 중…")
-                            webView.loadUrl(startUrl)
                         }
                     }
                     if (stream == null) {
@@ -406,12 +424,19 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                                 // because the iframe is cross-origin. Opening
                                 // that iframe as the top page makes its
                                 // player config readable on the next polls.
-                                if (stream == null && !topLoaded && polls >= 4) {
+                                // This is a LAST resort (20s in): the in-frame
+                                // document-start hook gets ample time first,
+                                // and the session-chain player is excluded —
+                                // it only works embedded (see sessionHost).
+                                if (stream == null && !topLoaded && polls >= 25) {
                                     val ifr = obj.optJSONArray("ifr")
                                     if (ifr != null) {
                                         val candidates = (0 until ifr.length())
                                             .map { ifr.optString(it) }
-                                            .filter { it.startsWith("http") && !isAdUrl(it) }
+                                            .filter {
+                                                it.startsWith("http") && !isAdUrl(it) &&
+                                                    (sessionHost == null || !it.contains(sessionHost, true))
+                                            }
                                         val pick = candidates.firstOrNull {
                                             isPlayerIframe(it, pageUrl, webView.url, strongOnly = true)
                                         } ?: candidates.singleOrNull {
@@ -444,7 +469,7 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                             }
                         }
                     }
-                    if (stream == null && polls % 3 == 0) {
+                    if (stream == null && polls >= 6 && polls % 3 == 0) {
                         onPhase("재생 버튼을 눌러 동영상 찾는 중… (안 되면 화면에서 직접 눌러주세요)")
                         webView.eval(clickJs)
                     } else if (stream == null && pageLoaded.get()) {
@@ -515,6 +540,12 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             // Without this, canceling the coroutine while a JS call is
             // in flight leaves the continuation un-resumed forever.
             cont.invokeOnCancellation { /* WebView drops the callback */ }
+            // A page that keeps navigating drops JS callbacks before
+            // they answer; never let a lost callback hang the poll loop
+            // (and with it the whole extraction timeout) forever.
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                if (cont.isActive) cont.resume(null)
+            }, 3_000)
             runCatching {
                 evaluateJavascript(js) { raw ->
                     if (!cont.isActive) return@evaluateJavascript
