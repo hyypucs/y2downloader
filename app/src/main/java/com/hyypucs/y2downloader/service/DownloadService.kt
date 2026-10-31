@@ -21,6 +21,7 @@ import com.hyypucs.y2downloader.hls.HlsEngine
 import com.hyypucs.y2downloader.hls.HlsException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -53,6 +54,7 @@ class DownloadService : Service() {
             }
             ACTION_CANCEL -> {
                 val id = intent.getStringExtra(EXTRA_TASK_ID) ?: return START_NOT_STICKY
+                synchronized(queue) { queue.removeAll { it == id } }
                 DownloadCenter.requestCancel(id)
             }
         }
@@ -80,9 +82,17 @@ class DownloadService : Service() {
                     }
                 }
             } finally {
-                releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                // A task enqueued while this worker was draining must
+                // not be lost to the stopSelf below: restart instead.
+                val hasMore = synchronized(queue) { queue.isNotEmpty() }
+                if (hasMore) {
+                    worker = null
+                    ensureWorker()
+                } else {
+                    releaseWakeLock()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
     }
@@ -257,6 +267,7 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
+        scope.cancel()
         releaseWakeLock()
         super.onDestroy()
     }
@@ -269,12 +280,18 @@ class DownloadService : Service() {
         private const val CHANNEL_PROGRESS = "download_progress"
         private const val CHANNEL_DONE = "download_done"
 
-        fun enqueue(context: Context, taskId: String) {
+        /** False when the platform refuses the start (app in background, Android 12+). */
+        fun enqueue(context: Context, taskId: String): Boolean {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_ENQUEUE
                 putExtra(EXTRA_TASK_ID, taskId)
             }
-            context.startForegroundService(intent)
+            return try {
+                context.startForegroundService(intent)
+                true
+            } catch (e: Exception) {
+                false
+            }
         }
 
         fun cancel(context: Context, taskId: String) {

@@ -241,6 +241,7 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             )
         } finally {
             runCatching { webView.stopLoading() }
+            runCatching { webView.loadUrl("about:blank") }
         }
     }
 

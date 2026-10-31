@@ -63,4 +63,4 @@
 ### 요구 사양
 
 - Android Studio 최신, JDK 17, Android SDK 35
-- 앱 실행: Android 8.0 (API 26) 이상
+- 앱 실행: Android 10 (API 29) 이상

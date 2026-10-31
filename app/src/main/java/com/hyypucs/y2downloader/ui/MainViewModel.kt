@@ -33,13 +33,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val tasks: StateFlow<List<DownloadTask>> = DownloadCenter.tasks
 
+    // WeakReference: the ViewModel outlives the Activity, so a strong
+    // reference would pin the destroyed Activity (and its context)
+    // after rotation or finish.
     @Volatile
-    private var webView: WebView? = null
-    private val extractor = Extractor { webView }
+    private var webViewRef: java.lang.ref.WeakReference<WebView>? = null
+    private val extractor = Extractor { webViewRef?.get() }
     private val extractionJobs = mutableMapOf<String, Job>()
 
     fun attachWebView(wv: WebView?) {
-        webView = wv
+        webViewRef = wv?.let { java.lang.ref.WeakReference(it) }
     }
 
     /**
@@ -48,7 +51,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * stop, or it would keep calling into a destroyed view.
      */
     fun onWebViewGone() {
-        webView = null
+        webViewRef = null
         val running = extractionJobs.filterValues { it.isActive }.keys
         for (id in running) {
             val phase = DownloadCenter.get(id)?.phase
@@ -163,7 +166,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         streamUrl = info.streamUrl,
                     )
                 }
-                DownloadService.enqueue(getApplication(), id)
+                // On Android 12+, starting a foreground service while
+                // the app sits in the background throws; turn that
+                // into a readable failure instead of a crash.
+                val started = DownloadService.enqueue(getApplication(), id)
+                if (!started) {
+                    DownloadCenter.update(id) {
+                        it.copy(
+                            phase = TaskPhase.FAILED,
+                            error = "앱이 백그라운드에 있어 다운로드를 시작하지 못했습니다. 앱을 연 상태에서 다시 시도해 주세요.",
+                        )
+                    }
+                }
             } catch (e: CancellationException) {
                 // CANCELED phase was set by cancelTask.
             } catch (e: ExtractException) {
@@ -191,9 +205,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Wait briefly until the UI's WebView is attached (used by Extractor via provider retries). */
     suspend fun awaitWebView(): WebView? {
         repeat(30) {
-            webView?.let { return it }
+            webViewRef?.get()?.let { return it }
             delay(100)
         }
-        return webView
+        return webViewRef?.get()
     }
 }
