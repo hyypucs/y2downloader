@@ -55,6 +55,7 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         onPhase("페이지 확인 중…")
         var fallbackTitle = ""
         var embedUrl: String? = null
+        var priorityPlayerUrl: String? = null
         try {
             val (finalUrl, html) = withContext(Dispatchers.IO) { fetchPage(pageUrl) }
             fallbackTitle = Titles.cleanTitle(pageTitle(html))
@@ -74,9 +75,13 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             // Sites that gate the player behind a session handshake
             // (data-session1 in the markup): run the handshake directly,
             // the same chain the web service uses. Best-effort — any
-            // failure falls through to the WebView stages.
-            withContext(Dispatchers.IO) { bunnySessionChain(html, pageUrl) }
-                ?.let { return it.copy(title = fallbackTitle) }
+            // failure falls through to the WebView stages. When only
+            // the player-page fetch fails (some player hosts reset
+            // plain HTTP clients), the signed player URL is handed to
+            // the WebView stage as a priority load instead.
+            val chain = withContext(Dispatchers.IO) { bunnySessionChain(html, pageUrl) }
+            chain.first?.let { return it.copy(title = fallbackTitle) }
+            priorityPlayerUrl = chain.second
         } catch (e: ExtractException) {
             throw e
         } catch (e: CancellationException) {
@@ -97,7 +102,9 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         }
         webView ?: throw ExtractException("브라우저를 준비하지 못했습니다. 다시 시도해 주세요.")
         onPhase("페이지 여는 중…")
-        return captureInWebView(webView, embedUrl ?: pageUrl, pageUrl, fallbackTitle, onPhase)
+        return captureInWebView(
+            webView, embedUrl ?: pageUrl, pageUrl, fallbackTitle, onPhase, priorityPlayerUrl,
+        )
     }
 
     /**
@@ -106,14 +113,16 @@ class Extractor(private val webViewProvider: () -> WebView?) {
      * session endpoint returns a signed player URL whose page holds
      * window.TVP_CONFIG with the real playlist address — which may be
      * disguised under a non-playlist extension, so it is read from the
-     * config, never matched by extension. Returns null when the page
-     * does not use this pattern or any step fails.
+     * config, never matched by extension. Returns (info, null) on
+     * success, (null, signedPlayerUrl) when the session worked but the
+     * player page itself could not be fetched over plain HTTP, and
+     * (null, null) when the page does not use this pattern.
      */
-    private fun bunnySessionChain(html: String, pageUrl: String): StreamInfo? {
-        val m = Regex("""data-session1="([^"]+)"""").find(html) ?: return null
+    private fun bunnySessionChain(html: String, pageUrl: String): Pair<StreamInfo?, String?> {
+        val m = Regex("""data-session1="([^"]+)"""").find(html) ?: return null to null
         val sessionJson = m.groupValues[1].replace("&quot;", "\"")
-        runCatching { JSONObject(sessionJson) }.getOrNull() ?: return null
-        val uri = runCatching { java.net.URI(pageUrl) }.getOrNull() ?: return null
+        runCatching { JSONObject(sessionJson) }.getOrNull() ?: return null to null
+        val uri = runCatching { java.net.URI(pageUrl) }.getOrNull() ?: return null to null
         val origin = "${uri.scheme}://${uri.host}" +
             (if (uri.port > 0) ":${uri.port}" else "")
         val post = okhttp3.Request.Builder()
@@ -123,11 +132,11 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             .post(sessionJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val resp = Http.client.newCall(post).execute().use { r ->
-            if (!r.isSuccessful) return null
+            if (!r.isSuccessful) return null to null
             runCatching { JSONObject(r.body?.string() ?: "") }.getOrNull()
-        } ?: return null
-        if (!resp.optBoolean("success")) return null
-        val rawPlayer = resp.optString("player_url").takeIf { it.isNotEmpty() } ?: return null
+        } ?: return null to null
+        if (!resp.optBoolean("success")) return null to null
+        val rawPlayer = resp.optString("player_url").takeIf { it.isNotEmpty() } ?: return null to null
         val playerUrl = when {
             rawPlayer.startsWith("http") -> rawPlayer
             rawPlayer.startsWith("/") -> origin + rawPlayer
@@ -135,22 +144,30 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         }
         val sep = if (playerUrl.contains('?')) "&" else "?"
         val signed = playerUrl + sep + "t=" + resp.optString("t") + "&sig=" + resp.optString("sig")
-        val playerHtml = Http.client.newCall(Http.request(signed, referer = pageUrl))
-            .execute().use { r ->
-                if (!r.isSuccessful) return null
-                r.body?.string()
-            } ?: return null
+        // The player host resets plain HTTP clients (non-browser TLS)
+        // on sight; a browser stack is needed for this page. Retry
+        // once, then hand the signed URL to the WebView stage, which
+        // loads it as a real browser and reads the config there.
+        var playerHtml: String? = null
+        for (attempt in 1..2) {
+            playerHtml = runCatching {
+                Http.client.newCall(Http.request(signed, referer = pageUrl))
+                    .execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+            }.getOrNull()
+            if (playerHtml != null) break
+        }
+        playerHtml ?: return null to signed
         val cfgM = Regex(
             """window\.TVP_CONFIG\s*=\s*(\{.*?\});</script>""",
             RegexOption.DOT_MATCHES_ALL,
-        ).find(playerHtml) ?: return null
-        val cfg = runCatching { JSONObject(cfgM.groupValues[1]) }.getOrNull() ?: return null
+        ).find(playerHtml) ?: return null to signed
+        val cfg = runCatching { JSONObject(cfgM.groupValues[1]) }.getOrNull() ?: return null to signed
         val src = cfg.optString("src")
-        if (src.isEmpty()) return null
+        if (src.isEmpty()) return null to signed
         return StreamInfo(
             src, "", pageUrl, "", Http.BROWSER_UA,
             src.substringBefore('?').endsWith(".mpd", true), "session",
-        )
+        ) to null
     }
 
     private fun fetchPage(url: String): Pair<String, String> {
@@ -188,9 +205,11 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         pageUrl: String,
         fallbackTitle: String,
         onPhase: (String) -> Unit,
+        priorityUrl: String? = null,
     ): StreamInfo = withContext(Dispatchers.Main) {
         val captured = AtomicReference<String?>(null)
         val pageLoaded = AtomicReference(false)
+        val mainFrameError = AtomicReference<String?>(null)
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -202,6 +221,9 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             loadsImagesAutomatically = true
             mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             javaScriptCanOpenWindowsAutomatically = true
+            // Present as plain mobile Chrome, not as a WebView: some
+            // players refuse to serve a detectable WebView at all.
+            userAgentString = Http.MOBILE_UA
         }
         // Players embedded from another origin (iframe) often need
         // their own cookies before they will hand out the stream.
@@ -273,8 +295,24 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             override fun onPageFinished(view: WebView, url: String) {
                 pageLoaded.set(true)
             }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: android.webkit.WebResourceError,
+            ) {
+                if (request.isForMainFrame) {
+                    mainFrameError.compareAndSet(
+                        null, error.description?.toString() ?: "load error",
+                    )
+                }
+            }
         }
-        webView.loadUrl(startUrl)
+        // A signed player URL from the session chain goes first: its
+        // config lives in the top frame there, readable by the probe.
+        // If it will not load, the loop falls back to the page itself.
+        var onPriorityPage = priorityUrl != null
+        webView.loadUrl(priorityUrl ?: startUrl)
 
         val hookJs = """
             (function(){ if (window.__y2hook) return; window.__y2hook = 1; window.__y2cap = [];
@@ -303,6 +341,7 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         try {
             val found = withTimeoutOrNull(60_000) {
                 var polls = 0
+                var errorPolls = 0
                 var stream: String? = null
                 var title = fallbackTitle
                 var topLoaded = false
@@ -312,6 +351,36 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                     captured.get()?.let { stream = it }
                     if (stream == null) injected.get()?.let { stream = it }
                     if (stream == null && polls >= 10) injectedVid.get()?.let { stream = it }
+                    if (stream == null) {
+                        val err = mainFrameError.get()
+                        if (err != null && onPriorityPage) {
+                            // The signed player page would not load on
+                            // its own; continue with the page itself.
+                            onPriorityPage = false
+                            mainFrameError.set(null)
+                            onPhase("페이지에서 동영상 찾는 중…")
+                            webView.loadUrl(startUrl)
+                        } else if (err != null && topLoaded) {
+                            // The promoted player page refused to load;
+                            // go back and keep sniffing on the page
+                            // instead of polling an error page.
+                            mainFrameError.set(null)
+                            runCatching { webView.goBack() }
+                        } else if (err != null) {
+                            // The page itself failed to load — polling
+                            // an error page for a minute helps no one.
+                            if (++errorPolls >= 3) {
+                                throw ExtractException(
+                                    "페이지를 열 수 없습니다. 네트워크 상태나 사이트 차단을 확인해 주세요.",
+                                )
+                            }
+                        }
+                        if (onPriorityPage && polls >= 15) {
+                            onPriorityPage = false
+                            onPhase("페이지에서 동영상 찾는 중…")
+                            webView.loadUrl(startUrl)
+                        }
+                    }
                     if (stream == null) {
                         webView.eval(hookJs)
                         val raw = webView.eval(probeJs)
