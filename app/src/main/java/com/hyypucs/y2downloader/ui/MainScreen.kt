@@ -1,0 +1,391 @@
+package com.hyypucs.y2downloader.ui
+
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.webkit.WebView
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.hyypucs.y2downloader.core.DownloadTask
+import com.hyypucs.y2downloader.core.TaskPhase
+
+private val QUALITY_OPTIONS = listOf(
+    "best" to "최고화질",
+    "1080" to "1080p",
+    "720" to "720p",
+    "480" to "480p",
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(vm: MainViewModel) {
+    val tasks by vm.tasks.collectAsState()
+    val extracting = tasks.firstOrNull { it.phase == TaskPhase.EXTRACTING }
+    val context = LocalContext.current
+
+    Scaffold(
+        topBar = { TopAppBar(title = { Text("Y2 Downloader") }) },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Spacer(Modifier.height(0.dp))
+            InputCard(vm, context)
+            if (extracting != null) {
+                ExtractionPanel(vm, extracting)
+            }
+            if (tasks.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 48.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Download,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.size(40.dp),
+                    )
+                    Text(
+                        "동영상 페이지 주소를 넣으면 mp4로 받아드려요",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "브라우저에서 공유 → Y2 Downloader로 보내도 됩니다",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                Text("작업 목록", style = MaterialTheme.typography.titleSmall)
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(tasks, key = { it.id }) { task -> TaskCard(vm, task, context) }
+                    item { Spacer(Modifier.height(8.dp)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InputCard(vm: MainViewModel, context: Context) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                value = vm.urlInput,
+                onValueChange = { vm.urlInput = it; vm.inputError = null },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("동영상 페이지 주소") },
+                placeholder = { Text("https://…") },
+                isError = vm.inputError != null,
+                supportingText = vm.inputError?.let { { Text(it) } },
+                trailingIcon = {
+                    if (vm.urlInput.isNotEmpty()) {
+                        IconButton(onClick = { vm.urlInput = "" }) {
+                            Icon(Icons.Filled.Close, contentDescription = "지우기")
+                        }
+                    } else {
+                        IconButton(onClick = {
+                            vm.pasteFromClipboard(
+                                context.getSystemService(ClipboardManager::class.java),
+                            )
+                        }) {
+                            Icon(Icons.Filled.ContentPaste, contentDescription = "붙여넣기")
+                        }
+                    }
+                },
+                maxLines = 3,
+            )
+            if (vm.suggestedUrl != null && vm.urlInput.isBlank()) {
+                TextButton(onClick = { vm.useSuggestion() }) {
+                    Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("클립보드의 링크 사용: ${vm.suggestedUrl}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("화질", style = MaterialTheme.typography.labelLarge)
+                QUALITY_OPTIONS.forEach { (value, label) ->
+                    FilterChip(
+                        selected = vm.quality == value,
+                        onClick = { vm.quality = value },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            Button(
+                onClick = { vm.createTask() },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = vm.urlInput.isNotBlank(),
+            ) {
+                Icon(Icons.Filled.Download, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("다운로드")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExtractionPanel(vm: MainViewModel, task: DownloadTask) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Text(
+                    task.detail.ifEmpty { "동영상 찾는 중…" },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).also { wv -> vm.attachWebView(wv) }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp),
+                onRelease = { wv ->
+                    vm.onWebViewGone()
+                    wv.destroy()
+                },
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "광고가 나오면 잠시 기다리거나 재생 버튼을 직접 눌러주세요",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { vm.cancelTask(task.id) }) { Text("취소") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhaseChip(phase: TaskPhase) {
+    val dark = isSystemInDarkTheme()
+    val (label, color) = when (phase) {
+        TaskPhase.QUEUED -> "대기 중" to MaterialTheme.colorScheme.outline
+        TaskPhase.EXTRACTING -> "찾는 중" to MaterialTheme.colorScheme.primary
+        TaskPhase.DOWNLOADING -> "받는 중" to MaterialTheme.colorScheme.primary
+        TaskPhase.CONVERTING -> "변환 중" to MaterialTheme.colorScheme.primary
+        TaskPhase.COMPLETED -> "완료" to if (dark) Color(0xFF81C784) else Color(0xFF2E7D32)
+        TaskPhase.FAILED -> "실패" to MaterialTheme.colorScheme.error
+        TaskPhase.CANCELED -> "취소됨" to MaterialTheme.colorScheme.outline
+    }
+    Surface(
+        color = color.copy(alpha = 0.14f),
+        contentColor = color,
+        shape = RoundedCornerShape(50),
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+@Composable
+private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    task.title.ifEmpty { task.pageUrl },
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                PhaseChip(task.phase)
+            }
+            Text(
+                task.pageUrl,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (task.phase == TaskPhase.EXTRACTING && task.detail.isNotEmpty()) {
+                Text(task.detail, style = MaterialTheme.typography.bodySmall)
+            }
+            if (task.phase == TaskPhase.DOWNLOADING || task.phase == TaskPhase.CONVERTING) {
+                LinearProgressIndicator(
+                    progress = { task.progress.toFloat().coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    if (task.phase == TaskPhase.CONVERTING) {
+                        "mp4로 변환 중…"
+                    } else {
+                        "${(task.progress * 100).toInt()}% · ${formatBytes(task.downloadedBytes)} · ${formatSpeed(task.speedBps)}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (task.phase == TaskPhase.COMPLETED) {
+                Text(
+                    task.outputName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (task.error.isNotEmpty()) {
+                Text(
+                    task.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (task.phase == TaskPhase.COMPLETED && task.outputUri.isNotEmpty()) {
+                    TextButton(onClick = {
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(Uri.parse(task.outputUri), "video/mp4")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        runCatching { context.startActivity(intent) }
+                    }) {
+                        Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("열기")
+                    }
+                    TextButton(onClick = {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "video/mp4"
+                            putExtra(Intent.EXTRA_STREAM, Uri.parse(task.outputUri))
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(intent, "공유"))
+                        }
+                    }) {
+                        Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("공유")
+                    }
+                }
+                if (task.phase == TaskPhase.FAILED || task.phase == TaskPhase.CANCELED) {
+                    TextButton(onClick = { vm.retryTask(task.id) }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("재시도")
+                    }
+                }
+                if (task.isActive) {
+                    TextButton(onClick = { vm.cancelTask(task.id) }) { Text("취소") }
+                }
+                IconButton(onClick = { vm.deleteTask(task.id) }) {
+                    Icon(Icons.Filled.Delete, contentDescription = "삭제")
+                }
+            }
+        }
+    }
+}
+
+fun formatBytes(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
+    bytes < 1024 * 1024 * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024))
+    else -> "%.2f GB".format(bytes / (1024.0 * 1024 * 1024))
+}
+
+fun formatSpeed(bps: Double): String = when {
+    bps <= 0 -> "-"
+    bps < 1024 -> "%.0f B/s".format(bps)
+    bps < 1024 * 1024 -> "%.1f KB/s".format(bps / 1024)
+    else -> "%.1f MB/s".format(bps / (1024 * 1024))
+}

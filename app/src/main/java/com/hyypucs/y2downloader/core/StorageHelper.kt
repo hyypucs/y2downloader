@@ -1,0 +1,55 @@
+package com.hyypucs.y2downloader.core
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Environment
+import android.os.StatFs
+import android.provider.MediaStore
+import java.io.File
+
+object StorageHelper {
+    /** Free bytes on the volume that holds the app's working files. */
+    fun freeBytes(context: Context): Long {
+        val dir = context.getExternalFilesDir(null) ?: context.cacheDir
+        return StatFs(dir.absolutePath).availableBytes
+    }
+
+    /**
+     * Copy a finished mp4 into the public Downloads/Y2Downloader
+     * folder through MediaStore (scoped-storage safe, no permission
+     * needed). Returns the content URI, or null on failure.
+     */
+    fun exportToDownloads(context: Context, mp4: File, displayName: String): Uri? {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+            put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
+            put(
+                MediaStore.Downloads.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/Y2Downloader",
+            )
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: return null
+        return try {
+            resolver.openOutputStream(uri)?.use { out ->
+                mp4.inputStream().use { it.copyTo(out, 1 shl 20) }
+            } ?: return null
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
+    }
+
+    /** Per-task scratch directory (segments live here until remux). */
+    fun workDir(context: Context, taskId: String): File {
+        val base = context.getExternalFilesDir("tasks") ?: File(context.cacheDir, "tasks")
+        return File(base, taskId).apply { mkdirs() }
+    }
+}

@@ -1,0 +1,360 @@
+package com.hyypucs.y2downloader.hls
+
+import com.hyypucs.y2downloader.core.Http
+import com.hyypucs.y2downloader.core.StreamInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import java.io.File
+import java.net.URI
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+class HlsException(message: String) : Exception(message)
+
+data class Variant(
+    val bandwidth: Long,
+    val height: Int,
+    val url: String,
+    val audioGroup: String?,
+)
+
+private data class RawKey(val uri: String?, val ivHex: String?)
+
+private data class MediaPlaylist(
+    val segments: List<String>,
+    val keys: List<RawKey?>,
+    val initSegment: String?,
+    val totalDuration: Double,
+    val endlist: Boolean,
+    val mediaSequence: Long,
+)
+
+private data class SegmentJob(
+    val index: Int,
+    val url: String,
+    val keyBytes: ByteArray?,
+    val iv: ByteArray?,
+    val outFile: File,
+)
+
+/**
+ * HLS download engine: a Kotlin port of the web service's downloader.
+ * Master → variant selection by quality cap → parallel segment
+ * download with per-segment resume and AES-128 decryption → TS
+ * concatenation → mp4 remux (stream copy, no re-encode).
+ */
+object HlsEngine {
+
+    // ---------- playlist parsing ----------
+
+    private fun resolve(base: String, ref: String): String =
+        runCatching { URI(base).resolve(ref).toString() }.getOrDefault(ref)
+
+    private fun attr(line: String, name: String): String? {
+        val m = Regex("""$name=("[^"]*"|[^,]*)""").find(line) ?: return null
+        return m.groupValues[1].trim('"')
+    }
+
+    fun parseMaster(text: String, base: String): Pair<List<Variant>, Map<String, String>> {
+        val variants = mutableListOf<Variant>()
+        val audioGroups = mutableMapOf<String, String>()
+        val lines = text.lines().map { it.trim() }
+        for (i in lines.indices) {
+            val ln = lines[i]
+            if (ln.startsWith("#EXT-X-MEDIA:") && attr(ln, "TYPE") == "AUDIO") {
+                val group = attr(ln, "GROUP-ID") ?: continue
+                val uri = attr(ln, "URI") ?: continue
+                val isDefault = attr(ln, "DEFAULT") == "YES"
+                if (isDefault || group !in audioGroups) {
+                    audioGroups[group] = resolve(base, uri)
+                }
+            } else if (ln.startsWith("#EXT-X-STREAM-INF:")) {
+                val bw = attr(ln, "BANDWIDTH")?.toLongOrNull() ?: 0L
+                val height = attr(ln, "RESOLUTION")
+                    ?.substringAfter('x')?.toIntOrNull() ?: 0
+                val audio = attr(ln, "AUDIO")
+                val urlLine = lines.drop(i + 1).firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                if (urlLine != null) {
+                    variants.add(Variant(bw, height, resolve(base, urlLine), audio))
+                }
+            }
+        }
+        return variants to audioGroups
+    }
+
+    /** Quality selection — same rules as the web service. */
+    fun selectVariant(variants: List<Variant>, quality: String): Variant {
+        val best = variants.maxByOrNull { it.bandwidth }!!
+        if (quality == "best") return best
+        val cap = quality.toIntOrNull() ?: return best
+        val withH = variants.filter { it.height > 0 }
+        if (withH.isEmpty()) return best
+        val under = withH.filter { it.height <= cap }
+        return if (under.isNotEmpty()) {
+            under.maxWithOrNull(compareBy({ it.height }, { it.bandwidth }))!!
+        } else {
+            withH.minWithOrNull(compareBy({ it.height }, { -it.bandwidth }))!!
+        }
+    }
+
+    fun parseMedia(text: String, base: String): MediaPlaylist {
+        val segments = mutableListOf<String>()
+        val keys = mutableListOf<RawKey?>()
+        var currentKey: RawKey? = null
+        var initSegment: String? = null
+        var total = 0.0
+        var endlist = false
+        var mediaSequence = 0L
+        for (raw in text.lines()) {
+            val ln = raw.trim()
+            when {
+                ln.startsWith("#EXT-X-MEDIA-SEQUENCE:") ->
+                    mediaSequence = ln.substringAfter(':').trim().toLongOrNull() ?: 0L
+                ln.startsWith("#EXT-X-KEY:") -> {
+                    currentKey = if (attr(ln, "METHOD") == "AES-128") {
+                        RawKey(attr(ln, "URI")?.let { resolve(base, it) }, attr(ln, "IV"))
+                    } else {
+                        null
+                    }
+                }
+                ln.startsWith("#EXT-X-MAP:") ->
+                    initSegment = attr(ln, "URI")?.let { resolve(base, it) }
+                ln.startsWith("#EXTINF:") ->
+                    total += ln.substringAfter(':').substringBefore(',').toDoubleOrNull() ?: 0.0
+                ln.startsWith("#EXT-X-ENDLIST") -> endlist = true
+                ln.isNotEmpty() && !ln.startsWith("#") -> {
+                    segments.add(resolve(base, ln))
+                    keys.add(currentKey)
+                }
+            }
+        }
+        return MediaPlaylist(segments, keys, initSegment, total, endlist, mediaSequence)
+    }
+
+    // ---------- HTTP helpers ----------
+
+    private fun fetchBytes(url: String, info: StreamInfo): ByteArray {
+        Http.client.newCall(Http.request(url, info)).execute().use { resp ->
+            if (!resp.isSuccessful) throw HlsException("HTTP ${resp.code}: $url")
+            return resp.body?.bytes() ?: throw HlsException("빈 응답: $url")
+        }
+    }
+
+    private fun fetchText(url: String, info: StreamInfo): String =
+        fetchBytes(url, info).toString(Charsets.UTF_8)
+
+    // ---------- crypto ----------
+
+    private fun sequenceIv(sequence: Long): ByteArray {
+        val iv = ByteArray(16)
+        var v = sequence
+        for (i in 15 downTo 8) {
+            iv[i] = (v and 0xFF).toByte()
+            v = v shr 8
+        }
+        return iv
+    }
+
+    private fun parseIv(hex: String): ByteArray {
+        val h = hex.removePrefix("0x").removePrefix("0X").padStart(32, '0')
+        return ByteArray(16) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+    }
+
+    private fun decrypt(data: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+        return cipher.doFinal(data)
+    }
+
+    // ---------- download ----------
+
+    /**
+     * Download [info]'s stream into [workDir] and remux to output.mp4.
+     * Segment files already present in [workDir] are reused (resume).
+     * [onProgress] reports (doneSegments, totalSegments, bytes, bps).
+     */
+    suspend fun download(
+        info: StreamInfo,
+        quality: String,
+        workDir: File,
+        isCanceled: () -> Boolean,
+        onProgress: (Int, Int, Long, Double) -> Unit,
+    ): File = withContext(Dispatchers.IO) {
+        workDir.mkdirs()
+        val topText = fetchText(info.streamUrl, info)
+        if (!topText.contains("#EXTM3U")) throw HlsException("HLS 재생목록 형식이 아닙니다")
+
+        var videoUrl = info.streamUrl
+        var audioUrl: String? = null
+        if (topText.contains("#EXT-X-STREAM-INF")) {
+            val (variants, audioGroups) = parseMaster(topText, info.streamUrl)
+            if (variants.isEmpty()) throw HlsException("재생목록에서 화질 정보를 찾지 못했습니다")
+            val chosen = selectVariant(variants, quality)
+            videoUrl = chosen.url
+            audioUrl = chosen.audioGroup?.let { audioGroups[it] }
+        }
+
+        val videoMedia = parseMedia(
+            if (videoUrl == info.streamUrl) topText else fetchText(videoUrl, info), videoUrl,
+        )
+        if (!videoMedia.endlist) throw HlsException("라이브 스트림은 지원하지 않습니다 (종료된 VOD만 가능)")
+        if (videoMedia.segments.isEmpty()) throw HlsException("재생목록에 세그먼트가 없습니다")
+        val audioMedia = audioUrl?.let { parseMedia(fetchText(it, info), it) }
+
+        // Resolve every referenced key once.
+        val keyCache = mutableMapOf<String, ByteArray>()
+        for (media in listOfNotNull(videoMedia, audioMedia)) {
+            for (k in media.keys) {
+                val uri = k?.uri ?: continue
+                if (uri !in keyCache) {
+                    val kb = fetchBytes(uri, info)
+                    if (kb.size != 16) throw HlsException("AES 키 길이가 올바르지 않습니다")
+                    keyCache[uri] = kb
+                }
+            }
+        }
+
+        fun jobsFor(media: MediaPlaylist, dirName: String): List<SegmentJob> {
+            val dir = File(workDir, dirName).apply { mkdirs() }
+            return media.segments.mapIndexed { idx, url ->
+                val raw = media.keys.getOrNull(idx)
+                SegmentJob(
+                    index = idx,
+                    url = url,
+                    keyBytes = raw?.uri?.let { keyCache[it] },
+                    iv = raw?.let { rk ->
+                        rk.ivHex?.let { parseIv(it) }
+                            ?: sequenceIv(media.mediaSequence + idx)
+                    },
+                    outFile = File(dir, "%06d.ts".format(idx)),
+                )
+            }
+        }
+
+        val videoJobs = jobsFor(videoMedia, "vseg")
+        val audioJobs = audioMedia?.let { jobsFor(it, "aseg") } ?: emptyList()
+        val allJobs = videoJobs + audioJobs
+        val totalCount = allJobs.size
+
+        var doneCount = 0
+        var doneBytes = 0L
+        var lastTime = System.nanoTime()
+        var lastBytes = 0L
+        var speed = 0.0
+        val lock = Any()
+
+        fun emitProgress() {
+            val now = System.nanoTime()
+            val dt = (now - lastTime) / 1e9
+            if (dt >= 0.7) {
+                speed = (doneBytes - lastBytes) / dt
+                lastTime = now
+                lastBytes = doneBytes
+            }
+            onProgress(doneCount, totalCount, doneBytes, speed)
+        }
+
+        // Init segments (fMP4) are stored unencrypted, ahead of the data.
+        suspend fun fetchInit(media: MediaPlaylist, name: String): File? {
+            val uri = media.initSegment ?: return null
+            val f = File(workDir, name)
+            if (f.exists() && f.length() > 0) return f
+            f.writeBytes(fetchBytes(uri, info))
+            return f
+        }
+        val videoInit = fetchInit(videoMedia, "vinit.bin")
+        val audioInit = audioMedia?.let { fetchInit(it, "ainit.bin") }
+
+        val semaphore = Semaphore(10)
+        coroutineScope {
+            val deferred = allJobs.map { job ->
+                async {
+                    semaphore.withPermit {
+                        if (isCanceled()) throw CancellationException("canceled")
+                        if (job.outFile.exists() && job.outFile.length() > 0) {
+                            synchronized(lock) {
+                                doneCount++
+                                doneBytes += job.outFile.length()
+                                emitProgress()
+                            }
+                            return@async
+                        }
+                        var lastError: Exception? = null
+                        for (attempt in 1..3) {
+                            try {
+                                val part = File(job.outFile.path + ".part")
+                                Http.client.newCall(Http.request(job.url, info)).execute()
+                                    .use { resp ->
+                                        if (!resp.isSuccessful) {
+                                            throw HlsException("HTTP ${resp.code}")
+                                        }
+                                        val body = resp.body
+                                            ?: throw HlsException("빈 세그먼트")
+                                        part.outputStream().use { out ->
+                                            body.byteStream().copyTo(out, 256 * 1024)
+                                        }
+                                    }
+                                var data = part.readBytes()
+                                if (job.keyBytes != null && job.iv != null) {
+                                    data = decrypt(data, job.keyBytes, job.iv)
+                                }
+                                job.outFile.outputStream().use { it.write(data) }
+                                part.delete()
+                                lastError = null
+                                break
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                lastError = e
+                                if (attempt < 3) delay(600L * attempt)
+                            }
+                        }
+                        if (lastError != null) {
+                            throw HlsException(
+                                "세그먼트 ${job.index + 1}/${totalCount} 다운로드 실패: " +
+                                    (lastError.message ?: "네트워크 오류"),
+                            )
+                        }
+                        synchronized(lock) {
+                            doneCount++
+                            doneBytes += job.outFile.length()
+                            emitProgress()
+                        }
+                    }
+                }
+            }
+            deferred.awaitAll()
+        }
+        if (isCanceled()) throw CancellationException("canceled")
+
+        // Concatenate video (init + segments) and audio.
+        fun concat(init: File?, jobs: List<SegmentJob>, out: File): File {
+            out.outputStream().use { os ->
+                init?.inputStream()?.use { it.copyTo(os, 256 * 1024) }
+                for (job in jobs) {
+                    job.outFile.inputStream().use { it.copyTo(os, 256 * 1024) }
+                }
+            }
+            return out
+        }
+        val videoTs = concat(videoInit, videoJobs, File(workDir, "video.ts"))
+        val audioTs = if (audioJobs.isNotEmpty()) {
+            concat(audioInit, audioJobs, File(workDir, "audio.ts"))
+        } else {
+            null
+        }
+
+        val outMp4 = File(workDir, "output.mp4")
+        Remuxer.remux(videoTs, audioTs, outMp4)
+        outMp4
+    }
+}
