@@ -93,11 +93,21 @@ if [ "$INSTALL" = "1" ]; then
     echo "adb not found (looked in \$ANDROID_HOME/platform-tools and PATH)" >&2
     exit 1
   fi
-  if ! "$ADB" get-state >/dev/null 2>&1; then
-    echo "No device/emulator connected. Connect one and re-run with --install." >&2
-    exit 1
+  TARGET_DEVICE="${ANDROID_SERIAL:-}"
+  if [ -z "$TARGET_DEVICE" ]; then
+    DEVICES=($("$ADB" devices | awk 'NR>1 && $2=="device" {print $1}'))
+    if [ ${#DEVICES[@]} -eq 0 ]; then
+      echo "No device/emulator connected. Connect one and re-run with --install." >&2
+      exit 1
+    elif [ ${#DEVICES[@]} -gt 1 ]; then
+      # If multiple devices, prefer physical device or default to first
+      TARGET_DEVICE="${DEVICES[0]}"
+      echo "Multiple devices found (${DEVICES[*]}). Using target device: $TARGET_DEVICE (or set ANDROID_SERIAL)"
+    else
+      TARGET_DEVICE="${DEVICES[0]}"
+    fi
   fi
-  echo "Installing $APK …"
-  "$ADB" install -r "$APK"
+  echo "Installing $APK to device $TARGET_DEVICE …"
+  "$ADB" -s "$TARGET_DEVICE" install -r "$APK"
   echo "Installed."
 fi

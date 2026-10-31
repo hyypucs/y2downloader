@@ -12,9 +12,9 @@ val keystorePath = System.getenv("Y2_KEYSTORE_PATH")
     ?: System.getenv("S_KEYSTORE_PATH") ?: System.getenv("KEYSTORE_PATH")
 val storePass = System.getenv("Y2_STORE_PASS")
     ?: System.getenv("S_STORE_PASS") ?: System.getenv("STORE_PASS")
-val keyPass = System.getenv("Y2_KEY_PASS")
+val signingKeyPass = System.getenv("Y2_KEY_PASS")
     ?: System.getenv("S_KEY_PASS") ?: System.getenv("KEY_PASS") ?: storePass
-val keyAlias = System.getenv("Y2_KEY_ALIAS")
+val signingKeyAlias = System.getenv("Y2_KEY_ALIAS")
     ?: System.getenv("S_KEY_ALIAS") ?: System.getenv("KEY_ALIAS") ?: "release-alias"
 val hasReleaseSigning = keystorePath != null && storePass != null
 
@@ -35,8 +35,8 @@ android {
             create("release") {
                 storeFile = file(keystorePath!!)
                 storePassword = storePass
-                keyAlias = keyAlias
-                keyPassword = keyPass
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPass
             }
         }
     }
