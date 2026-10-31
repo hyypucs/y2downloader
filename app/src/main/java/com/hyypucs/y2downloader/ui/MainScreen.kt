@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -31,12 +32,15 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -45,6 +49,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +79,26 @@ fun MainScreen(vm: MainViewModel) {
     val context = LocalContext.current
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("Y2 Downloader") }) },
+        topBar = {
+            TopAppBar(title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Download,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.padding(7.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text("Y2 Downloader")
+                }
+            })
+        },
     ) { padding ->
         Column(
             modifier = Modifier
@@ -93,12 +120,18 @@ fun MainScreen(vm: MainViewModel) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(
-                        Icons.Filled.Download,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.size(40.dp),
-                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(76.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(20.dp),
+                        )
+                    }
                     Text(
                         "동영상 페이지 주소를 넣으면 mp4로 받아드려요",
                         style = MaterialTheme.typography.bodyMedium,
@@ -124,9 +157,10 @@ fun MainScreen(vm: MainViewModel) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun InputCard(vm: MainViewModel, context: Context) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -163,22 +197,47 @@ private fun InputCard(vm: MainViewModel, context: Context) {
                     Text("클립보드의 링크 사용: ${vm.suggestedUrl}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            // Quality is a select box: a chip row overflows on
+            // narrow phones, a dropdown never does.
+            var qualityExpanded by rememberSaveable { mutableStateOf(false) }
+            ExposedDropdownMenuBox(
+                expanded = qualityExpanded,
+                onExpandedChange = { qualityExpanded = it },
             ) {
-                Text("화질", style = MaterialTheme.typography.labelLarge)
-                QUALITY_OPTIONS.forEach { (value, label) ->
-                    FilterChip(
-                        selected = vm.quality == value,
-                        onClick = { vm.quality = value },
-                        label = { Text(label) },
-                    )
+                OutlinedTextField(
+                    value = QUALITY_OPTIONS.firstOrNull { it.first == vm.quality }?.second
+                        ?: "최고화질",
+                    onValueChange = {},
+                    readOnly = true,
+                    label = { Text("화질") },
+                    trailingIcon = {
+                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = qualityExpanded)
+                    },
+                    colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
+                    modifier = Modifier
+                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                        .fillMaxWidth(),
+                )
+                ExposedDropdownMenu(
+                    expanded = qualityExpanded,
+                    onDismissRequest = { qualityExpanded = false },
+                ) {
+                    QUALITY_OPTIONS.forEach { (value, label) ->
+                        DropdownMenuItem(
+                            text = { Text(label) },
+                            onClick = {
+                                vm.quality = value
+                                qualityExpanded = false
+                            },
+                            contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
+                        )
+                    }
                 }
             }
             Button(
                 onClick = { vm.createTask() },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                shape = RoundedCornerShape(14.dp),
                 enabled = vm.urlInput.isNotBlank(),
             ) {
                 Icon(Icons.Filled.Download, contentDescription = null)
@@ -193,6 +252,7 @@ private fun InputCard(vm: MainViewModel, context: Context) {
 private fun ExtractionPanel(vm: MainViewModel, task: DownloadTask) {
     Card(
         modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer,
         ),
@@ -267,7 +327,7 @@ private fun PhaseChip(phase: TaskPhase) {
 
 @Composable
 private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -312,7 +372,11 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
             }
             if (task.phase == TaskPhase.COMPLETED) {
                 Text(
-                    task.outputName,
+                    if (task.downloadedBytes > 0) {
+                        "${task.outputName} · ${formatBytes(task.downloadedBytes)}"
+                    } else {
+                        task.outputName
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

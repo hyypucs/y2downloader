@@ -8,9 +8,10 @@
 #   ./build.sh release --install  Release build, then install to a device
 #   ./build.sh debug --install    Debug build, then install to a device
 #
-# Nothing is vendored in this repository: the Gradle distribution (when
-# neither ./gradlew nor a system gradle is available) and every library
-# dependency are downloaded at build time.
+# Nothing is vendored in this repository: build tools come from the
+# Mac's shared locations (Android Studio's JDK, the common Gradle
+# wrapper cache under ~/.gradle, or a shared Gradle under ~/.local),
+# and every library dependency is downloaded at build time.
 #
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -29,9 +30,15 @@ case "$VARIANT" in
 esac
 
 # --- toolchain -------------------------------------------------------------
-# Prefer Android Studio's bundled JDK when JAVA_HOME is not set.
+# Build tools are the Mac's shared ones — nothing is downloaded into
+# this project. JDK: $JAVA_HOME, else Android Studio's bundled JBR,
+# else a JDK registered with macOS (java_home).
 if [ -z "${JAVA_HOME:-}" ] && [ -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]; then
   export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+fi
+if [ -z "${JAVA_HOME:-}" ] && [ -x /usr/libexec/java_home ]; then
+  JAVA_HOME="$(/usr/libexec/java_home -v 21 2>/dev/null || /usr/libexec/java_home -v 17 2>/dev/null || true)"
+  if [ -n "$JAVA_HOME" ]; then export JAVA_HOME; fi
 fi
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 
@@ -46,23 +53,43 @@ if [ -f "./signing.env" ]; then
 fi
 
 # --- gradle ----------------------------------------------------------------
+# Resolution order — every location is Mac-common, none is inside this
+# project:
+#   1. ./gradlew (its distributions live in the shared ~/.gradle cache)
+#   2. $GRADLE_HOME when set
+#   3. the shared wrapper cache ~/.gradle/wrapper/dists
+#   4. a gradle on PATH (e.g. Homebrew)
+#   5. a shared install under ~/.local/gradle — downloaded once, there,
+#      and reused by every project on this Mac.
 GRADLE_VERSION="8.9"
+GRADLE=""
 if [ -f "gradle/wrapper/gradle-wrapper.jar" ] && [ -x "./gradlew" ]; then
   GRADLE="./gradlew"
-elif command -v gradle >/dev/null 2>&1; then
-  GRADLE="gradle"
-else
-  GRADLE_HOME=".tools/gradle-${GRADLE_VERSION}"
-  if [ ! -x "${GRADLE_HOME}/bin/gradle" ]; then
-    echo "Downloading Gradle ${GRADLE_VERSION} (first run only)…"
-    mkdir -p .tools
-    curl -fL --retry 3 -o ".tools/gradle-${GRADLE_VERSION}-bin.zip" \
-      "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
-    unzip -q -o ".tools/gradle-${GRADLE_VERSION}-bin.zip" -d .tools
-    mv ".tools/gradle-${GRADLE_VERSION}" "${GRADLE_HOME}" 2>/dev/null || true
-    rm -f ".tools/gradle-${GRADLE_VERSION}-bin.zip"
-  fi
+elif [ -n "${GRADLE_HOME:-}" ] && [ -x "${GRADLE_HOME}/bin/gradle" ]; then
   GRADLE="${GRADLE_HOME}/bin/gradle"
+else
+  for cand in "$HOME"/.gradle/wrapper/dists/gradle-"${GRADLE_VERSION}"-bin/*/gradle-"${GRADLE_VERSION}"/bin/gradle; do
+    if [ -x "$cand" ]; then
+      GRADLE="$cand"
+      break
+    fi
+  done
+  if [ -z "$GRADLE" ] && command -v gradle >/dev/null 2>&1; then
+    GRADLE="gradle"
+  fi
+  if [ -z "$GRADLE" ]; then
+    SHARED_GRADLE="$HOME/.local/gradle/gradle-${GRADLE_VERSION}"
+    if [ ! -x "${SHARED_GRADLE}/bin/gradle" ]; then
+      echo "Downloading Gradle ${GRADLE_VERSION} into the shared location ${SHARED_GRADLE} (first run only)…"
+      mkdir -p "$HOME/.local/gradle"
+      TMPZIP="$HOME/.local/gradle/.gradle-${GRADLE_VERSION}-bin.zip.tmp"
+      curl -fL --retry 3 -o "$TMPZIP" \
+        "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+      unzip -q -o "$TMPZIP" -d "$HOME/.local/gradle"
+      rm -f "$TMPZIP"
+    fi
+    GRADLE="${SHARED_GRADLE}/bin/gradle"
+  fi
 fi
 
 # --- build -----------------------------------------------------------------

@@ -5,14 +5,20 @@ import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.hyypucs.y2downloader.core.Http
 import com.hyypucs.y2downloader.core.StreamInfo
 import com.hyypucs.y2downloader.core.Titles
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.util.concurrent.atomic.AtomicReference
@@ -65,7 +71,15 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                 } ?: iframeRe.find(html)?.groupValues?.get(1)
             Titles.pickFromHeadings(headingsIn(html)).takeIf { it.isNotEmpty() }
                 ?.let { fallbackTitle = it }
+            // Sites that gate the player behind a session handshake
+            // (data-session1 in the markup): run the handshake directly,
+            // the same chain the web service uses. Best-effort — any
+            // failure falls through to the WebView stages.
+            withContext(Dispatchers.IO) { bunnySessionChain(html, pageUrl) }
+                ?.let { return it.copy(title = fallbackTitle) }
         } catch (e: ExtractException) {
+            throw e
+        } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             // Static probe is best-effort; the WebView stage decides.
@@ -84,6 +98,59 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         webView ?: throw ExtractException("브라우저를 준비하지 못했습니다. 다시 시도해 주세요.")
         onPhase("페이지 여는 중…")
         return captureInWebView(webView, embedUrl ?: pageUrl, pageUrl, fallbackTitle, onPhase)
+    }
+
+    /**
+     * Session-gated player chain (bunny-frame style): the markup
+     * carries a data-session1 JSON blob; POSTing it to the site's
+     * session endpoint returns a signed player URL whose page holds
+     * window.TVP_CONFIG with the real playlist address — which may be
+     * disguised under a non-playlist extension, so it is read from the
+     * config, never matched by extension. Returns null when the page
+     * does not use this pattern or any step fails.
+     */
+    private fun bunnySessionChain(html: String, pageUrl: String): StreamInfo? {
+        val m = Regex("""data-session1="([^"]+)"""").find(html) ?: return null
+        val sessionJson = m.groupValues[1].replace("&quot;", "\"")
+        runCatching { JSONObject(sessionJson) }.getOrNull() ?: return null
+        val uri = runCatching { java.net.URI(pageUrl) }.getOrNull() ?: return null
+        val origin = "${uri.scheme}://${uri.host}" +
+            (if (uri.port > 0) ":${uri.port}" else "")
+        val post = okhttp3.Request.Builder()
+            .url(origin + "/api/create_session.php")
+            .header("User-Agent", Http.BROWSER_UA)
+            .header("Referer", pageUrl)
+            .post(sessionJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val resp = Http.client.newCall(post).execute().use { r ->
+            if (!r.isSuccessful) return null
+            runCatching { JSONObject(r.body?.string() ?: "") }.getOrNull()
+        } ?: return null
+        if (!resp.optBoolean("success")) return null
+        val rawPlayer = resp.optString("player_url").takeIf { it.isNotEmpty() } ?: return null
+        val playerUrl = when {
+            rawPlayer.startsWith("http") -> rawPlayer
+            rawPlayer.startsWith("/") -> origin + rawPlayer
+            else -> "$origin/$rawPlayer"
+        }
+        val sep = if (playerUrl.contains('?')) "&" else "?"
+        val signed = playerUrl + sep + "t=" + resp.optString("t") + "&sig=" + resp.optString("sig")
+        val playerHtml = Http.client.newCall(Http.request(signed, referer = pageUrl))
+            .execute().use { r ->
+                if (!r.isSuccessful) return null
+                r.body?.string()
+            } ?: return null
+        val cfgM = Regex(
+            """window\.TVP_CONFIG\s*=\s*(\{.*?\});</script>""",
+            RegexOption.DOT_MATCHES_ALL,
+        ).find(playerHtml) ?: return null
+        val cfg = runCatching { JSONObject(cfgM.groupValues[1]) }.getOrNull() ?: return null
+        val src = cfg.optString("src")
+        if (src.isEmpty()) return null
+        return StreamInfo(
+            src, "", pageUrl, "", Http.BROWSER_UA,
+            src.substringBefore('?').endsWith(".mpd", true), "session",
+        )
     }
 
     private fun fetchPage(url: String): Pair<String, String> {
@@ -133,6 +200,59 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             allowContentAccess = false
             setSupportMultipleWindows(false)
             loadsImagesAutomatically = true
+            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            javaScriptCanOpenWindowsAutomatically = true
+        }
+        // Players embedded from another origin (iframe) often need
+        // their own cookies before they will hand out the stream.
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        val frameHookJs = """
+            (function(){ if (window.__y2ds) return; window.__y2ds = 1;
+              var send = function(kind, u){ try { if (u && window.y2post) window.y2post.postMessage(kind + u); } catch(e){} };
+              var push = function(u){ try { if (u && /\.(m3u8|mpd)(\?|#|$)/i.test(u)) send('PL:', u); } catch(e){} };
+              var of = window.fetch; if (of) window.fetch = function(){ var a = arguments[0]; push(a && a.url ? a.url : a); return of.apply(this, arguments); };
+              var oo = XMLHttpRequest.prototype.open; XMLHttpRequest.prototype.open = function(m, u){ push(u); return oo.apply(this, arguments); };
+              var n = 0;
+              var iv = setInterval(function(){ n++;
+                try {
+                  if (window.TVP_CONFIG && window.TVP_CONFIG.src) { send('CFG:', window.TVP_CONFIG.src); clearInterval(iv); return; }
+                  var v = document.querySelector('video');
+                  if (v && v.currentSrc && /^https?:/i.test(v.currentSrc)) send('VID:', v.currentSrc);
+                } catch(e){}
+                if (n > 120) clearInterval(iv);
+              }, 500);
+            })();
+        """.trimIndent()
+        // Hooks that run inside EVERY frame, including cross-origin
+        // player iframes whose DOM the top page cannot read. The script
+        // reports playlist fetches and player config (TVP_CONFIG) back
+        // through a WebMessageListener — no JavaScript bridge is ever
+        // exposed to page code beyond this one-way postMessage port.
+        val injected = AtomicReference<String?>(null)
+        val injectedVid = AtomicReference<String?>(null)
+        var scriptHandler: ScriptHandler? = null
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            runCatching {
+                WebViewCompat.addWebMessageListener(webView, "y2post", setOf("*")) { _, message, _, _, _ ->
+                    val data = message.data ?: return@addWebMessageListener
+                    val url = data.substringAfter(':', "")
+                    if (!url.startsWith("http") || isAdUrl(url)) return@addWebMessageListener
+                    // A <video> src can be an ad or a placeholder, so it
+                    // is only a last-resort candidate (see poll loop);
+                    // config / playlist reports win immediately.
+                    if (data.startsWith("VID:")) {
+                        if (injectedVid.get() == null) injectedVid.set(url)
+                    } else if (injected.get() == null) {
+                        injected.set(url)
+                    }
+                }
+            }
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            scriptHandler = runCatching {
+                WebViewCompat.addDocumentStartJavaScript(webView, frameHookJs, setOf("*"))
+            }.getOrNull()
         }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -174,6 +294,8 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         val probeJs = """
             JSON.stringify({ cap: window.__y2cap || [],
               cfg: (window.TVP_CONFIG && window.TVP_CONFIG.src) || '',
+              vid: (function(){ var v = document.querySelector('video'); return v ? (v.currentSrc || v.src || '') : ''; })(),
+              ifr: Array.from(document.querySelectorAll('iframe')).map(function(f){ return f.src || f.getAttribute('data-src') || ''; }).slice(0, 8),
               title: document.title || '',
               heads: Array.from(document.querySelectorAll('h1, h2')).map(function(e){ return e.innerText || ''; }).slice(0, 12) })
         """.trimIndent()
@@ -183,10 +305,13 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                 var polls = 0
                 var stream: String? = null
                 var title = fallbackTitle
+                var topLoaded = false
                 while (stream == null) {
                     delay(800)
                     polls++
                     captured.get()?.let { stream = it }
+                    if (stream == null) injected.get()?.let { stream = it }
+                    if (stream == null && polls >= 10) injectedVid.get()?.let { stream = it }
                     if (stream == null) {
                         webView.eval(hookJs)
                         val raw = webView.eval(probeJs)
@@ -200,6 +325,42 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                                 if (stream == null) {
                                     val cfg = obj.optString("cfg")
                                     if (cfg.isNotEmpty() && !isAdUrl(cfg)) stream = cfg
+                                }
+                                if (stream == null) {
+                                    val vid = obj.optString("vid")
+                                    if (vid.startsWith("http") && !isAdUrl(vid)) stream = vid
+                                }
+                                // Some sites create the player iframe only
+                                // after a session handshake, and its config
+                                // (or a playlist URL disguised under another
+                                // extension) is invisible from the top frame
+                                // because the iframe is cross-origin. Opening
+                                // that iframe as the top page makes its
+                                // player config readable on the next polls.
+                                if (stream == null && !topLoaded && polls >= 4) {
+                                    val ifr = obj.optJSONArray("ifr")
+                                    if (ifr != null) {
+                                        val candidates = (0 until ifr.length())
+                                            .map { ifr.optString(it) }
+                                            .filter { it.startsWith("http") && !isAdUrl(it) }
+                                        val pick = candidates.firstOrNull {
+                                            isPlayerIframe(it, pageUrl, webView.url, strongOnly = true)
+                                        } ?: candidates.singleOrNull {
+                                            // A lone cross-origin iframe on a
+                                            // video page is the player; with
+                                            // several, guessing could promote
+                                            // an ad frame instead — don't.
+                                            isPlayerIframe(it, pageUrl, webView.url, strongOnly = false)
+                                        }
+                                        if (pick != null) {
+                                            topLoaded = true
+                                            onPhase("플레이어 여는 중…")
+                                            // Player hosts often refuse a bare
+                                            // top-level hit; carry the page as
+                                            // Referer, like the iframe load did.
+                                            webView.loadUrl(pick, mapOf("Referer" to pageUrl))
+                                        }
+                                    }
                                 }
                                 val heads = obj.optJSONArray("heads")
                                 if (heads != null && title.isEmpty()) {
@@ -240,9 +401,37 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                 via = "webview",
             )
         } finally {
+            runCatching { WebViewCompat.removeWebMessageListener(webView, "y2post") }
+            scriptHandler?.let { h -> runCatching { h.remove() } }
+            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false) }
+            runCatching { webView.webViewClient = WebViewClient() }
             runCatching { webView.stopLoading() }
             runCatching { webView.loadUrl("about:blank") }
         }
+    }
+
+    /**
+     * Whether an iframe URL found in the page looks like the video
+     * player. Strong matches name the player outright; otherwise any
+     * cross-origin iframe qualifies (on a video page it is almost
+     * always the player), while same-page/self iframes never do.
+     */
+    private fun isPlayerIframe(
+        candidate: String,
+        pageUrl: String,
+        currentUrl: String?,
+        strongOnly: Boolean,
+    ): Boolean {
+        if (candidate.trimEnd('/') == pageUrl.trimEnd('/')) return false
+        if (currentUrl != null && candidate.trimEnd('/') == currentUrl.trimEnd('/')) return false
+        val u = candidate.lowercase()
+        val strong = u.contains("player") || u.contains("embed") || u.contains("video") ||
+            u.contains("bunny") || u.contains("/play")
+        if (strong) return true
+        if (strongOnly) return false
+        val pageHost = runCatching { java.net.URI(pageUrl).host }.getOrNull() ?: return false
+        val candHost = runCatching { java.net.URI(candidate).host }.getOrNull() ?: return false
+        return candHost != pageHost
     }
 
     private fun isAdUrl(url: String): Boolean {

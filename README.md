@@ -49,8 +49,12 @@
 ./build.sh debug --install    # 디버그 빌드 후 설치
 ```
 
-`build.sh`는 `./gradlew` → 시스템 `gradle` 순으로 찾고, 없으면 Gradle 8.9를
-`.tools/`(gitignore됨)에 내려받아 사용한다. Android Studio에서 그냥 열어도 된다.
+`build.sh`는 빌드 도구를 프로젝트 안이 아니라 **맥 공용 위치**에서 찾는다.
+JDK는 Android Studio 번들 JBR(없으면 macOS `java_home`), Gradle은
+`./gradlew` → `$GRADLE_HOME` → 공용 래퍼 캐시(`~/.gradle/wrapper/dists`) →
+PATH의 `gradle` 순으로 찾고, 어디에도 없으면 공용 위치
+`~/.local/gradle/`에 한 번만 내려받아 모든 프로젝트가 함께 쓴다.
+Android Studio에서 그냥 열어도 된다.
 
 ### 릴리스 서명
 
