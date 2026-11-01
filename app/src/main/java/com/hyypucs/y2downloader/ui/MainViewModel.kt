@@ -3,6 +3,7 @@ package com.hyypucs.y2downloader.ui
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.net.Uri
 import android.webkit.WebView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -141,11 +142,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         DownloadService.cancel(getApplication(), id)
     }
 
-    fun deleteTask(id: String) {
+    /**
+     * Removes the task from the list. The scratch work dir always goes;
+     * the exported mp4 in Downloads is only deleted when [deleteFile]
+     * is set (the UI asks first for completed tasks). A failed file
+     * delete — e.g. the user already removed it — never blocks the
+     * record removal.
+     */
+    fun deleteTask(id: String, deleteFile: Boolean = false) {
         extractionJobs[id]?.cancel()
+        val outputUri = if (deleteFile) {
+            DownloadCenter.get(id)?.outputUri.orEmpty()
+        } else {
+            ""
+        }
         DownloadCenter.remove(id)
         val dir = StorageHelper.workDir(getApplication(), id)
-        viewModelScope.launch { runCatching { dir.deleteRecursively() } }
+        viewModelScope.launch {
+            if (outputUri.isNotEmpty()) {
+                runCatching {
+                    getApplication<Application>().contentResolver
+                        .delete(Uri.parse(outputUri), null, null)
+                }
+            }
+            runCatching { dir.deleteRecursively() }
+        }
     }
 
     private fun runExtraction(id: String) {

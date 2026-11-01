@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -327,6 +328,10 @@ private fun PhaseChip(phase: TaskPhase) {
 
 @Composable
 private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
+    // Only a finished download has a file in Downloads worth asking
+    // about; every other task deletes immediately, as before.
+    val hasOutputFile = task.phase == TaskPhase.COMPLETED && task.outputUri.isNotEmpty()
+    var showDeleteDialog by remember { mutableStateOf(false) }
     Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -432,11 +437,46 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
                 if (task.isActive) {
                     TextButton(onClick = { vm.cancelTask(task.id) }) { Text("취소") }
                 }
-                IconButton(onClick = { vm.deleteTask(task.id) }) {
+                IconButton(onClick = {
+                    if (hasOutputFile) {
+                        showDeleteDialog = true
+                    } else {
+                        vm.deleteTask(task.id)
+                    }
+                }) {
                     Icon(Icons.Filled.Delete, contentDescription = "삭제")
                 }
             }
         }
+    }
+    if (showDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = { Text("삭제") },
+            text = {
+                Text(
+                    "기록만 지울까요, 다운로드한 파일도 함께 지울까요?\n" +
+                        "파일: ${task.outputName}",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteDialog = false
+                    vm.deleteTask(task.id, deleteFile = true)
+                }) {
+                    Text("파일도 함께 삭제", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showDeleteDialog = false
+                        vm.deleteTask(task.id)
+                    }) { Text("기록만 삭제") }
+                    TextButton(onClick = { showDeleteDialog = false }) { Text("취소") }
+                }
+            },
+        )
     }
 }
 
