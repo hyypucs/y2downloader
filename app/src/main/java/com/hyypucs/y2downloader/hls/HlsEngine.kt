@@ -144,6 +144,22 @@ object HlsEngine {
     // ---------- HTTP helpers ----------
 
     private suspend fun fetchBytes(url: String, info: StreamInfo): ByteArray {
+        // Session-chain streams sit behind the TLS gate for their
+        // whole lifetime — playlist, keys and segments all reset the
+        // plain client — so Chrome's stack goes first for them and
+        // the plain client is only the fallback.
+        if (info.via == "session" && CronetHttp.available()) {
+            try {
+                return CronetHttp.get(url, CronetHttp.headers(info))
+            } catch (e: CronetHttp.HttpStatusException) {
+                throw HlsException("HTTP ${e.status}: $url")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Transport-level failure on Chrome's stack too:
+                // fall through to the plain client below.
+            }
+        }
         try {
             return Http.client.newCall(Http.request(url, info)).execute().use { resp ->
                 if (!resp.isSuccessful) throw HlsException("HTTP ${resp.code}: $url")
@@ -153,11 +169,44 @@ object HlsEngine {
             // Transport-level failure (reset/stall): some CDNs gate on
             // the TLS fingerprint and only let Chrome through — retry
             // once over Chrome's own stack when it is available.
-            if (!CronetHttp.available()) throw e
+            // Session-chain streams already went Cronet-first above.
+            if (info.via == "session" || !CronetHttp.available()) throw e
             try {
                 return CronetHttp.get(url, CronetHttp.headers(info))
             } catch (se: CronetHttp.HttpStatusException) {
                 throw HlsException("HTTP ${se.status}: $url")
+            }
+        }
+    }
+
+    /**
+     * One segment body into [part]. Session-chain streams go over
+     * Chrome's stack first (same gate as [fetchBytes]); everything
+     * else streams through the plain client, whose transport
+     * failures the caller retries over Cronet.
+     */
+    private suspend fun fetchSegmentToFile(url: String, info: StreamInfo, part: File) {
+        if (info.via == "session" && CronetHttp.available()) {
+            try {
+                part.writeBytes(CronetHttp.get(url, CronetHttp.headers(info)))
+                return
+            } catch (e: CronetHttp.HttpStatusException) {
+                throw HlsException("HTTP ${e.status}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Chrome's stack failed at transport level: fall
+                // through to the plain client once.
+            }
+        }
+        Http.client.newCall(Http.request(url, info)).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw HlsException("HTTP ${resp.code}")
+            }
+            val body = resp.body
+                ?: throw HlsException("빈 세그먼트")
+            part.outputStream().use { out ->
+                body.byteStream().copyTo(out, 256 * 1024)
             }
         }
     }
@@ -306,21 +355,15 @@ object HlsEngine {
                             try {
                                 val part = File(job.outFile.path + ".part")
                                 try {
-                                    Http.client.newCall(Http.request(job.url, info)).execute()
-                                        .use { resp ->
-                                            if (!resp.isSuccessful) {
-                                                throw HlsException("HTTP ${resp.code}")
-                                            }
-                                            val body = resp.body
-                                                ?: throw HlsException("빈 세그먼트")
-                                            part.outputStream().use { out ->
-                                                body.byteStream().copyTo(out, 256 * 1024)
-                                            }
-                                        }
+                                    fetchSegmentToFile(job.url, info, part)
                                 } catch (e: java.io.IOException) {
                                     // Same TLS-gate fallback as fetchBytes:
                                     // segments come from the gated CDN too.
-                                    if (!CronetHttp.available()) throw e
+                                    // Session-chain streams already went
+                                    // Cronet-first inside fetchSegmentToFile.
+                                    if (info.via == "session" || !CronetHttp.available()) {
+                                        throw e
+                                    }
                                     part.delete()
                                     part.writeBytes(
                                         CronetHttp.get(job.url, CronetHttp.headers(info)),

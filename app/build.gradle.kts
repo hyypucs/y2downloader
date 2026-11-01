@@ -81,8 +81,15 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.webkit:webkit:1.12.1")
-    // Chrome's network stack (via Play services): some CDNs gate on
-    // the TLS fingerprint and reset every non-Chrome client.
-    implementation("com.google.android.gms:play-services-cronet:18.1.1")
+    // Chrome's network stack, embedded in the app: some CDNs gate on
+    // the TLS fingerprint and reset every non-Chrome client. The Play
+    // services variant silently disabled itself on devices where no
+    // provider was installable, dropping gated hosts back to the
+    // plain client — so the embedded provider ships with the app.
+    // 143.7445.0 is the latest stable in the established artifact
+    // structure (the 500.x line is a transitional repackaging whose
+    // cronet-api is already marked deprecated).
+    implementation("org.chromium.net:cronet-embedded:143.7445.0")
+    implementation("org.chromium.net:cronet-api:143.7445.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

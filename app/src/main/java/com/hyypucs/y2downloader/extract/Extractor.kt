@@ -52,7 +52,31 @@ class Extractor(private val webViewProvider: () -> WebView?) {
     private val iframeRe =
         Regex("""<iframe[^>]+?(?:data-src|src)\s*=\s*"(https?://[^"]+)"""", RegexOption.IGNORE_CASE)
 
+    /**
+     * Step-by-step outcome of the session chain, kept only so a total
+     * extraction failure can say exactly where the chain broke (which
+     * client, which HTTP status). Reset per [extract] call and
+     * dropped again on success.
+     */
+    private val chainTrace = StringBuilder()
+
+    private fun traceStep(step: String) {
+        if (chainTrace.isNotEmpty()) chainTrace.append(" · ")
+        chainTrace.append(step)
+    }
+
     suspend fun extract(pageUrl: String, onPhase: (String) -> Unit): StreamInfo {
+        chainTrace.clear()
+        try {
+            return extractStages(pageUrl, onPhase)
+        } catch (e: ExtractException) {
+            val trace = chainTrace.toString()
+            if (trace.isEmpty() || e.message?.contains(trace) == true) throw e
+            throw ExtractException("${e.message}\n[세션 체인 진단] $trace")
+        }
+    }
+
+    private suspend fun extractStages(pageUrl: String, onPhase: (String) -> Unit): StreamInfo {
         // ---- Stage 1: static probe ----
         onPhase("페이지 확인 중…")
         var fallbackTitle = ""
@@ -128,17 +152,69 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         val uri = runCatching { java.net.URI(pageUrl) }.getOrNull() ?: return null to null
         val origin = "${uri.scheme}://${uri.host}" +
             (if (uri.port > 0) ":${uri.port}" else "")
-        val post = okhttp3.Request.Builder()
-            .url(origin + "/api/create_session.php")
-            .header("User-Agent", Http.BROWSER_UA)
-            .header("Referer", pageUrl)
-            .post(sessionJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-        val resp = Http.client.newCall(post).execute().use { r ->
-            if (!r.isSuccessful) return null to null
-            runCatching { JSONObject(r.body?.string() ?: "") }.getOrNull()
-        } ?: return null to null
-        if (!resp.optBoolean("success")) return null to null
+
+        // The whole chain — session POST, player GET, and later the
+        // stream itself — runs on one stack with cookies carried
+        // across, exactly like the web service's single impersonated
+        // session. Cronet goes first because the player host resets
+        // plain HTTP clients (non-Chrome TLS) on sight; the plain
+        // client is only the fallback for when Cronet is unavailable.
+        // Every step leaves a trace note so a total failure can be
+        // reported with its breaking point (see extract()).
+        var data: JSONObject? = null
+        var sessionCookie = ""
+        if (CronetHttp.available()) {
+            try {
+                val r = CronetHttp.post(
+                    origin + "/api/create_session.php",
+                    sessionJson.toByteArray(Charsets.UTF_8),
+                    mapOf(
+                        "User-Agent" to Http.BROWSER_UA,
+                        "Referer" to pageUrl,
+                        "Content-Type" to "application/json; charset=utf-8",
+                    ),
+                )
+                traceStep("POST cronet ${r.status}")
+                if (r.status in 200..299) {
+                    data = runCatching {
+                        JSONObject(r.body.toString(Charsets.UTF_8))
+                    }.getOrNull()
+                    if (data != null) sessionCookie = r.cookies()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                traceStep("POST cronet 실패(${e.javaClass.simpleName})")
+            }
+        }
+        if (data == null) {
+            val post = okhttp3.Request.Builder()
+                .url(origin + "/api/create_session.php")
+                .header("User-Agent", Http.BROWSER_UA)
+                .header("Referer", pageUrl)
+                .post(sessionJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            data = try {
+                Http.client.newCall(post).execute().use { r ->
+                    traceStep("POST okhttp ${r.code}")
+                    // OkHttp's client has no cookie jar here, so any
+                    // Set-Cookie on this response is dropped — one more
+                    // reason this path is only the fallback.
+                    if (!r.isSuccessful) null
+                    else runCatching { JSONObject(r.body?.string() ?: "") }.getOrNull()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                traceStep("POST okhttp 실패(${e.javaClass.simpleName})")
+                null
+            }
+        }
+        val resp = data ?: return null to null
+        if (!resp.optBoolean("success")) {
+            traceStep("세션 거부(success=false)")
+            return null to null
+        }
         val rawPlayer = resp.optString("player_url").takeIf { it.isNotEmpty() } ?: return null to null
         val playerUrl = when {
             rawPlayer.startsWith("http") -> rawPlayer
@@ -147,43 +223,77 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         }
         val sep = if (playerUrl.contains('?')) "&" else "?"
         val signed = playerUrl + sep + "t=" + resp.optString("t") + "&sig=" + resp.optString("sig")
-        // The player host resets plain HTTP clients (non-Chrome TLS)
-        // on sight. Chrome's own stack (Cronet) carries the genuine
-        // fingerprint and passes the gate, so it goes first; the
-        // plain client is the fallback for providers without Cronet.
-        // If both fail, return the signed URL: the WebView stage uses
-        // its host to protect the embedded player (sessionHost).
+        val pUri = runCatching { java.net.URI(playerUrl) }.getOrNull()
+        val playerOrigin = if (pUri?.host != null) {
+            "${pUri.scheme}://${pUri.host}" + (if (pUri.port > 0) ":${pUri.port}" else "")
+        } else {
+            origin
+        }
+        // The player page is fetched with the page origin as Referer
+        // and the session cookie attached, like the web service's
+        // session does. If both stacks fail, return the signed URL:
+        // the WebView stage uses its host to protect the embedded
+        // player (sessionHost).
         var playerHtml: String? = null
         if (CronetHttp.available()) {
-            playerHtml = runCatching {
-                CronetHttp.getString(
+            playerHtml = try {
+                val text = CronetHttp.getString(
                     signed,
-                    mapOf(
-                        "User-Agent" to Http.BROWSER_UA,
-                        "Referer" to pageUrl,
-                    ),
+                    buildMap {
+                        put("User-Agent", Http.BROWSER_UA)
+                        put("Referer", "$origin/")
+                        if (sessionCookie.isNotEmpty()) put("Cookie", sessionCookie)
+                    },
                 )
-            }.getOrNull()
+                traceStep("플레이어 cronet OK")
+                text
+            } catch (e: CronetHttp.HttpStatusException) {
+                traceStep("플레이어 cronet HTTP ${e.status}")
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                traceStep("플레이어 cronet 실패(${e.javaClass.simpleName})")
+                null
+            }
         }
         if (playerHtml == null) {
             for (attempt in 1..2) {
                 playerHtml = runCatching {
-                    Http.client.newCall(Http.request(signed, referer = pageUrl))
+                    val req = Http.request(signed, referer = "$origin/").newBuilder()
+                        .apply {
+                            if (sessionCookie.isNotEmpty()) {
+                                header("Cookie", sessionCookie)
+                            }
+                        }
+                        .build()
+                    Http.client.newCall(req)
                         .execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
                 }.getOrNull()
-                if (playerHtml != null) break
+                if (playerHtml != null) {
+                    traceStep("플레이어 okhttp OK")
+                    break
+                }
             }
+            if (playerHtml == null) traceStep("플레이어 okhttp 실패")
         }
         playerHtml ?: return null to signed
         val cfgM = Regex(
             """window\.TVP_CONFIG\s*=\s*(\{.*?\});</script>""",
             RegexOption.DOT_MATCHES_ALL,
-        ).find(playerHtml) ?: return null to signed
+        ).find(playerHtml) ?: run {
+            traceStep("TVP_CONFIG 없음")
+            return null to signed
+        }
         val cfg = runCatching { JSONObject(cfgM.groupValues[1]) }.getOrNull() ?: return null to signed
         val src = cfg.optString("src")
         if (src.isEmpty()) return null to signed
+        traceStep("TVP_CONFIG 확보")
+        // The stream is fetched with the player origin as Referer
+        // (the web service does the same): the playlist CDN checks
+        // it against the player, not against the page.
         return StreamInfo(
-            src, "", pageUrl, "", Http.BROWSER_UA,
+            src, "", "$playerOrigin/", sessionCookie, Http.BROWSER_UA,
             src.substringBefore('?').endsWith(".mpd", true), "session",
         ) to null
     }
