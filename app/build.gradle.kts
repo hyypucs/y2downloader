@@ -102,5 +102,10 @@ dependencies {
     // cronet-api is already marked deprecated).
     implementation("org.chromium.net:cronet-embedded:143.7445.0")
     implementation("org.chromium.net:cronet-api:143.7445.0")
+    // The generated TDLib Java API (org.drinkless.tdlib, vendored in
+    // the source tree with libtdjni.so) annotates with
+    // androidx.annotation; it also arrives transitively, but the
+    // vendored sources name it directly, so declare it directly.
+    implementation("androidx.annotation:annotation:1.8.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

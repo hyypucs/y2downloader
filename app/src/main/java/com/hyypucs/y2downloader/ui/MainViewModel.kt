@@ -21,6 +21,13 @@ import com.hyypucs.y2downloader.core.UrlPolicy
 import com.hyypucs.y2downloader.extract.ExtractException
 import com.hyypucs.y2downloader.extract.Extractor
 import com.hyypucs.y2downloader.service.DownloadService
+import com.hyypucs.y2downloader.telegram.TelegramAttachment
+import com.hyypucs.y2downloader.telegram.TelegramClient
+import com.hyypucs.y2downloader.telegram.TelegramDownloadRef
+import com.hyypucs.y2downloader.telegram.TelegramException
+import com.hyypucs.y2downloader.telegram.TelegramLinks
+import com.hyypucs.y2downloader.telegram.TelegramLoginRequiredException
+import com.hyypucs.y2downloader.telegram.TelegramMessageInfo
 import com.hyypucs.y2downloader.x.XExtractor
 import com.hyypucs.y2downloader.x.XLoginRequiredException
 import com.hyypucs.y2downloader.x.XSession
@@ -45,6 +52,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Whether an X session exists in the WebView cookie store. */
     var xLoggedIn by mutableStateOf(false)
 
+    /** Whether the Telegram panel (keys / login / session) is showing. */
+    var showTelegram by mutableStateOf(false)
+
+    /** Telegram authorization state, straight from the client. */
+    val telegramAuth: StateFlow<TelegramClient.AuthState> = TelegramClient.authState
+
+    /** Async Telegram notices (parameter errors, dropped sessions). */
+    val telegramNotice: StateFlow<String?> = TelegramClient.authNotice
+
+    /** A login-step error from the last submit (wrong code, …). */
+    var tgError by mutableStateOf<String?>(null)
+
+    /** True while a login step is in flight. */
+    var tgBusy by mutableStateOf(false)
+
+    /** Attachment-picker state for a Telegram message link. */
+    var telegramPicker by mutableStateOf<TelegramPickerUi>(TelegramPickerUi.Hidden)
+    private var pendingTelegramUrl: String = ""
+
     val tasks: StateFlow<List<DownloadTask>> = DownloadCenter.tasks
 
     /** Persisted completed downloads (survives app restarts). */
@@ -63,6 +89,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // Chrome network stack for TLS-fingerprint-gated CDNs.
         CronetHttp.init(app)
         HistoryStore.init(app)
+        // Restore a stored Telegram session, if any (no-op without keys).
+        TelegramClient.init(app)
         refreshXLogin()
     }
 
@@ -85,6 +113,121 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun logoutX() {
         XSession.logout()
         refreshXLogin()
+    }
+
+    // ---------------- Telegram ----------------
+
+    fun openTelegram() {
+        TelegramClient.init(getApplication())
+        tgError = null
+        showTelegram = true
+    }
+
+    fun closeTelegram() {
+        showTelegram = false
+        TelegramClient.clearNotice()
+    }
+
+    fun tgSaveKeys(apiIdText: String, apiHash: String) {
+        val apiId = apiIdText.trim().toIntOrNull()
+        if (apiId == null || apiId <= 0) {
+            tgError = "api_id는 숫자로 입력해 주세요"
+            return
+        }
+        if (apiHash.isBlank()) {
+            tgError = "api_hash를 입력해 주세요"
+            return
+        }
+        tgError = null
+        TelegramClient.saveApiKeysAndRestart(getApplication(), apiId, apiHash.trim())
+    }
+
+    fun tgSubmitPhone(phone: String) = tgAction { TelegramClient.submitPhoneNumber(phone) }
+
+    fun tgSubmitCode(code: String) = tgAction { TelegramClient.submitCode(code) }
+
+    fun tgSubmitPassword(password: String) =
+        tgAction { TelegramClient.submitPassword(password) }
+
+    fun tgLogout() {
+        TelegramClient.logout()
+    }
+
+    private fun tgAction(block: suspend () -> Unit) {
+        if (tgBusy) return
+        tgBusy = true
+        tgError = null
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (e: TelegramLoginRequiredException) {
+                tgError = "텔레그램 세션이 없어요. 처음부터 다시 로그인해 주세요"
+            } catch (e: TelegramException) {
+                tgError = e.message
+            } catch (e: Exception) {
+                tgError = "오류: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                tgBusy = false
+            }
+        }
+    }
+
+    /** Resolve a t.me link into its attachments for the picker. */
+    private fun startTelegramResolve(url: String) {
+        pendingTelegramUrl = url
+        if (!TelegramClient.isReady) {
+            // Mirror the X flow: explain via the input error and
+            // bring the login panel up right away.
+            inputError = "텔레그램 로그인이 먼저 필요해요"
+            openTelegram()
+            return
+        }
+        telegramPicker = TelegramPickerUi.Loading
+        viewModelScope.launch {
+            try {
+                val info = TelegramClient.resolveMessage(url)
+                telegramPicker = TelegramPickerUi.Ready(info)
+            } catch (e: TelegramLoginRequiredException) {
+                telegramPicker = TelegramPickerUi.Hidden
+                inputError = "텔레그램 로그인이 먼저 필요해요"
+                openTelegram()
+            } catch (e: TelegramException) {
+                telegramPicker = TelegramPickerUi.Failed(e.message ?: "메시지를 읽지 못했어요")
+            } catch (e: Exception) {
+                telegramPicker = TelegramPickerUi.Failed(
+                    "메시지를 읽지 못했어요: ${e.message ?: e.javaClass.simpleName}",
+                )
+            }
+        }
+    }
+
+    fun closeTelegramPicker() {
+        telegramPicker = TelegramPickerUi.Hidden
+    }
+
+    /** The user picked one attachment: create the download task. */
+    fun pickTelegramAttachment(info: TelegramMessageInfo, att: TelegramAttachment) {
+        val task = DownloadTask(
+            id = UUID.randomUUID().toString().replace("-", "").take(12),
+            pageUrl = pendingTelegramUrl,
+            // Telegram serves the file as-is; there is no quality axis.
+            quality = "best",
+            title = info.caption.ifEmpty { att.fileName },
+        )
+        DownloadCenter.add(task)
+        DownloadCenter.telegramRefs[task.id] = TelegramDownloadRef(
+            chatId = info.chatId,
+            messageId = info.messageId,
+            fileId = att.fileId,
+            fileName = att.fileName,
+            mimeType = att.mimeType,
+            expectedSize = att.sizeBytes,
+        )
+        DownloadCenter.update(task.id) {
+            it.copy(totalBytes = att.sizeBytes)
+        }
+        telegramPicker = TelegramPickerUi.Hidden
+        startServiceOrFail(task.id)
     }
 
     fun attachWebView(wv: WebView?) {
@@ -157,6 +300,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         inputError = null
+        // Telegram message links take their own path: resolve the
+        // message first and let the user pick an attachment.
+        if (TelegramLinks.isTelegramMessageUrl(url)) {
+            urlInput = ""
+            startTelegramResolve(url)
+            return
+        }
         val task = DownloadTask(
             id = UUID.randomUUID().toString().replace("-", "").take(12),
             pageUrl = url,
@@ -172,7 +322,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         DownloadCenter.update(id) {
             it.copy(phase = TaskPhase.QUEUED, error = "", progress = 0.0, speedBps = 0.0)
         }
-        runExtraction(id)
+        // Telegram tasks have no extraction step — the ref is all
+        // the service needs, and it survives the failed attempt.
+        if (DownloadCenter.telegramRefs.containsKey(id)) {
+            startServiceOrFail(id)
+        } else {
+            runExtraction(id)
+        }
+    }
+
+    /** Enqueue the download service, surfacing a background-start refusal. */
+    private fun startServiceOrFail(id: String) {
+        val started = DownloadService.enqueue(getApplication(), id)
+        if (!started) {
+            DownloadCenter.update(id) {
+                it.copy(
+                    phase = TaskPhase.FAILED,
+                    error = "앱이 백그라운드에 있어 다운로드를 시작하지 못했습니다. 앱을 연 상태에서 다시 시도해 주세요.",
+                )
+            }
+        }
     }
 
     fun cancelTask(id: String) {
@@ -237,6 +406,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * the record itself.
      */
     fun redownload(entry: HistoryEntry) {
+        // A Telegram entry re-runs the resolve-and-pick flow: the
+        // file id behind a message can change, and the picker is
+        // what creates the task (same as a fresh Telegram link).
+        if (TelegramLinks.isTelegramMessageUrl(entry.pageUrl)) {
+            startTelegramResolve(entry.pageUrl)
+            return
+        }
         val task = DownloadTask(
             id = UUID.randomUUID().toString().replace("-", "").take(12),
             pageUrl = entry.pageUrl,
@@ -282,15 +458,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // On Android 12+, starting a foreground service while
                 // the app sits in the background throws; turn that
                 // into a readable failure instead of a crash.
-                val started = DownloadService.enqueue(getApplication(), id)
-                if (!started) {
-                    DownloadCenter.update(id) {
-                        it.copy(
-                            phase = TaskPhase.FAILED,
-                            error = "앱이 백그라운드에 있어 다운로드를 시작하지 못했습니다. 앱을 연 상태에서 다시 시도해 주세요.",
-                        )
-                    }
-                }
+                startServiceOrFail(id)
             } catch (e: CancellationException) {
                 // CANCELED phase was set by cancelTask.
             } catch (e: XLoginRequiredException) {
@@ -332,4 +500,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         return webViewRef?.get()
     }
+}
+
+/** Attachment-picker state for one Telegram message link. */
+sealed interface TelegramPickerUi {
+    data object Hidden : TelegramPickerUi
+    data object Loading : TelegramPickerUi
+    data class Ready(val info: TelegramMessageInfo) : TelegramPickerUi
+    data class Failed(val message: String) : TelegramPickerUi
 }

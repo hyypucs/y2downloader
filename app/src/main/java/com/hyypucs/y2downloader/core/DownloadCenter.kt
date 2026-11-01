@@ -1,5 +1,6 @@
 package com.hyypucs.y2downloader.core
 
+import com.hyypucs.y2downloader.telegram.TelegramDownloadRef
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -17,6 +18,13 @@ object DownloadCenter {
     /** Stream contexts captured by extraction, keyed by task id. */
     val streams = ConcurrentHashMap<String, StreamInfo>()
 
+    /**
+     * Telegram attachments chosen for download, keyed by task id.
+     * Telegram tasks carry one of these instead of a [StreamInfo]:
+     * the bytes move through TDLib, not through an HTTP fetch.
+     */
+    val telegramRefs = ConcurrentHashMap<String, TelegramDownloadRef>()
+
     /** Ids the user canceled; engines check this between segments. */
     val canceled = ConcurrentHashMap.newKeySet<String>()
 
@@ -33,6 +41,7 @@ object DownloadCenter {
     fun remove(id: String) {
         _tasks.update { list -> list.filterNot { it.id == id } }
         streams.remove(id)
+        telegramRefs.remove(id)
         canceled.remove(id)
     }
 

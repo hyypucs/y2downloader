@@ -24,6 +24,10 @@ import com.hyypucs.y2downloader.core.Titles
 import com.hyypucs.y2downloader.hls.FfmpegRemuxer
 import com.hyypucs.y2downloader.hls.HlsEngine
 import com.hyypucs.y2downloader.hls.HlsException
+import com.hyypucs.y2downloader.telegram.TelegramClient
+import com.hyypucs.y2downloader.telegram.TelegramDownloadRef
+import com.hyypucs.y2downloader.telegram.TelegramException
+import com.hyypucs.y2downloader.telegram.TelegramLoginRequiredException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -54,6 +58,8 @@ class DownloadService : Service() {
         // Downloads may run without the UI process having inited it.
         CronetHttp.init(this)
         HistoryStore.init(this)
+        // Restore a stored Telegram session, if the user has one.
+        TelegramClient.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -111,6 +117,13 @@ class DownloadService : Service() {
 
     private suspend fun runTask(id: String) {
         val task = DownloadCenter.get(id) ?: return
+        // Telegram tasks move their bytes through TDLib instead of
+        // an HTTP fetch; they carry a ref, not a stream.
+        val tgRef = DownloadCenter.telegramRefs[id]
+        if (tgRef != null) {
+            runTelegramTask(id, task, tgRef)
+            return
+        }
         val info = DownloadCenter.streams[id]
         if (info == null) {
             DownloadCenter.update(id) {
@@ -238,6 +251,188 @@ class DownloadService : Service() {
         }
     }
 
+    /**
+     * One Telegram attachment: TDLib downloads it into its own files
+     * directory (progress via UpdateFile), then the finished file is
+     * exported to Downloads/Y2Downloader like every other source and
+     * TDLib's local copy is dropped — the export is the deliverable.
+     */
+    private suspend fun runTelegramTask(
+        id: String,
+        task: com.hyypucs.y2downloader.core.DownloadTask,
+        ref: TelegramDownloadRef,
+    ) {
+        if (DownloadCenter.isCanceled(id)) return
+        if (!TelegramClient.isReady) {
+            DownloadCenter.update(id) {
+                it.copy(
+                    phase = TaskPhase.FAILED,
+                    error = "텔레그램 로그인 세션이 없어요. 텔레그램 메뉴에서 로그인한 뒤 다시 시도해 주세요.",
+                )
+            }
+            return
+        }
+        // Space guard, matched to where the bytes actually land:
+        // the file occupies TDLib storage and is then copied out to
+        // Downloads, so peak usage is roughly twice its size.
+        val tdFiles = TelegramClient.filesDir(this)
+        val free = android.os.StatFs(tdFiles.absolutePath).availableBytes
+        val needed = if (ref.expectedSize > 0) {
+            ref.expectedSize * 2 + 256L * 1024 * 1024
+        } else {
+            1_500_000_000L
+        }
+        if (free < needed) {
+            DownloadCenter.update(id) {
+                it.copy(phase = TaskPhase.FAILED, error = "저장 공간이 부족합니다")
+            }
+            return
+        }
+        DownloadCenter.update(id) {
+            it.copy(phase = TaskPhase.DOWNLOADING, detail = "", error = "")
+        }
+        var lastNotifAt = 0L
+        var lastBytes = 0L
+        var lastSampleAt = System.currentTimeMillis()
+        var speed = 0.0
+        try {
+            val done = TelegramClient.downloadFile(
+                fileId = ref.fileId,
+                isCanceled = { DownloadCenter.isCanceled(id) },
+                onProgress = { downloaded, total ->
+                    val now = System.currentTimeMillis()
+                    val dt = (now - lastSampleAt) / 1000.0
+                    if (dt >= 0.4 && downloaded >= lastBytes) {
+                        val instant = (downloaded - lastBytes) / dt
+                        speed = if (speed == 0.0) instant else speed * 0.6 + instant * 0.4
+                        lastBytes = downloaded
+                        lastSampleAt = now
+                    }
+                    DownloadCenter.update(id) { t ->
+                        t.copy(
+                            phase = TaskPhase.DOWNLOADING,
+                            progress = if (total > 0) {
+                                (downloaded.toDouble() / total).coerceIn(0.0, 1.0)
+                            } else {
+                                t.progress
+                            },
+                            downloadedBytes = downloaded,
+                            totalBytes = if (total > 0) total else t.totalBytes,
+                            speedBps = speed,
+                        )
+                    }
+                    if (now - lastNotifAt > 1000) {
+                        lastNotifAt = now
+                        val pct = if (total > 0) (downloaded * 100 / total).toInt() else 0
+                        notifyProgress(task.title, pct)
+                    }
+                },
+            )
+            if (DownloadCenter.isCanceled(id)) return
+            val localPath = done.local?.path.orEmpty()
+            val localFile = File(localPath)
+            if (localPath.isEmpty() || !localFile.exists()) {
+                DownloadCenter.update(id) {
+                    it.copy(phase = TaskPhase.FAILED, error = "텔레그램이 받은 파일을 찾지 못했습니다")
+                }
+                return
+            }
+            val displayName = telegramDisplayName(task.title, ref)
+            val mime = telegramMime(ref, displayName)
+            val uri = StorageHelper.exportToDownloads(this, localFile, displayName, mime)
+            if (uri == null) {
+                DownloadCenter.update(id) {
+                    it.copy(phase = TaskPhase.FAILED, error = "다운로드 폴더에 저장하지 못했습니다")
+                }
+                return
+            }
+            DownloadCenter.update(id) {
+                it.copy(
+                    phase = TaskPhase.COMPLETED,
+                    progress = 1.0,
+                    speedBps = 0.0,
+                    outputName = displayName,
+                    outputUri = uri.toString(),
+                    downloadedBytes = localFile.length(),
+                    totalBytes = localFile.length(),
+                )
+            }
+            HistoryStore.add(
+                HistoryEntry(
+                    id = id,
+                    title = task.title.ifEmpty { displayName },
+                    pageUrl = task.pageUrl,
+                    quality = task.quality,
+                    outputName = displayName,
+                    outputUri = uri.toString(),
+                    sizeBytes = localFile.length(),
+                    completedAt = System.currentTimeMillis(),
+                    remuxMethod = "",
+                    source = HistoryStore.SOURCE_TELEGRAM,
+                ),
+            )
+            notifyCompleted(displayName, uri, mime)
+            // The export is the deliverable; free TDLib's copy.
+            TelegramClient.deleteLocalFile(ref.fileId)
+        } catch (e: CancellationException) {
+            // Phase was already set to CANCELED by requestCancel.
+        } catch (e: TelegramLoginRequiredException) {
+            if (!DownloadCenter.isCanceled(id)) {
+                DownloadCenter.update(id) {
+                    it.copy(
+                        phase = TaskPhase.FAILED,
+                        error = "텔레그램 로그인이 풀렸어요. 텔레그램 메뉴에서 다시 로그인해 주세요.",
+                        speedBps = 0.0,
+                    )
+                }
+            }
+        } catch (e: TelegramException) {
+            if (!DownloadCenter.isCanceled(id)) {
+                DownloadCenter.update(id) {
+                    it.copy(
+                        phase = TaskPhase.FAILED,
+                        error = "텔레그램 다운로드 실패: ${e.message}",
+                        speedBps = 0.0,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            if (!DownloadCenter.isCanceled(id)) {
+                DownloadCenter.update(id) {
+                    it.copy(
+                        phase = TaskPhase.FAILED,
+                        error = "다운로드 실패: ${e.message ?: e.javaClass.simpleName}",
+                        speedBps = 0.0,
+                    )
+                }
+            }
+        }
+    }
+
+    /** Keep the attachment's own name/extension, made file-safe. */
+    private fun telegramDisplayName(taskTitle: String, ref: TelegramDownloadRef): String {
+        val raw = ref.fileName.trim()
+        val dot = raw.lastIndexOf('.')
+        val ext = if (dot > 0) {
+            raw.substring(dot + 1).lowercase().filter { it.isLetterOrDigit() }.take(10)
+        } else {
+            ""
+        }
+        val baseRaw = if (dot > 0) raw.substring(0, dot) else raw
+        val base = Titles.fileBaseName(
+            baseRaw.ifEmpty { taskTitle },
+            "telegram_${ref.messageId}",
+        )
+        return if (ext.isNotEmpty()) "$base.$ext" else base
+    }
+
+    private fun telegramMime(ref: TelegramDownloadRef, displayName: String): String {
+        if (ref.mimeType.isNotBlank()) return ref.mimeType
+        val ext = displayName.substringAfterLast('.', "")
+        return android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    }
+
     // ---------------- notifications ----------------
 
     private fun notificationManager(): NotificationManager =
@@ -284,9 +479,9 @@ class DownloadService : Service() {
         notificationManager().notify(NOTIF_ID, notif)
     }
 
-    private fun notifyCompleted(displayName: String, uri: Uri) {
+    private fun notifyCompleted(displayName: String, uri: Uri, mimeType: String = "video/mp4") {
         val view = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "video/mp4")
+            setDataAndType(uri, mimeType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val pending = PendingIntent.getActivity(

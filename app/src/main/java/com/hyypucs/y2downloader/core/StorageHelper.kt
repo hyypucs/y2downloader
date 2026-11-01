@@ -20,11 +20,24 @@ object StorageHelper {
      * folder through MediaStore (scoped-storage safe, no permission
      * needed). Returns the content URI, or null on failure.
      */
-    fun exportToDownloads(context: Context, mp4: File, displayName: String): Uri? {
+    fun exportToDownloads(context: Context, mp4: File, displayName: String): Uri? =
+        exportToDownloads(context, mp4, displayName, "video/mp4")
+
+    /**
+     * [exportToDownloads] for an arbitrary finished file (Telegram
+     * attachments keep their own type and extension instead of being
+     * forced into an mp4 shape).
+     */
+    fun exportToDownloads(
+        context: Context,
+        file: File,
+        displayName: String,
+        mimeType: String,
+    ): Uri? {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-            put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
             put(
                 MediaStore.Downloads.RELATIVE_PATH,
                 Environment.DIRECTORY_DOWNLOADS + "/Y2Downloader",
@@ -35,7 +48,7 @@ object StorageHelper {
             ?: return null
         return try {
             resolver.openOutputStream(uri)?.use { out ->
-                mp4.inputStream().use { it.copyTo(out, 1 shl 20) }
+                file.inputStream().use { it.copyTo(out, 1 shl 20) }
             } ?: return null
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)

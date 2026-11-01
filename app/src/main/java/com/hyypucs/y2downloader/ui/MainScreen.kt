@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -83,6 +84,9 @@ fun MainScreen(vm: MainViewModel) {
     val extracting = tasks.firstOrNull { it.phase == TaskPhase.EXTRACTING }
     val context = LocalContext.current
     var showHistory by rememberSaveable { mutableStateOf(false) }
+    var showLicenses by rememberSaveable { mutableStateOf(false) }
+    val tgAuth by vm.telegramAuth.collectAsStateWithLifecycle()
+    val tgReady = tgAuth is com.hyypucs.y2downloader.telegram.TelegramClient.AuthState.Ready
 
     Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
@@ -107,6 +111,17 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = { vm.openTelegram() }) {
+                        Icon(
+                            Icons.Filled.Send,
+                            contentDescription = if (tgReady) "텔레그램 로그인됨" else "텔레그램",
+                            tint = if (tgReady) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                     IconButton(onClick = { vm.openXLogin() }) {
                         Icon(
                             Icons.Filled.AccountCircle,
@@ -189,6 +204,24 @@ fun MainScreen(vm: MainViewModel) {
     // automatically when an X task finds no session).
     if (vm.showXLogin) {
         XLoginScreen(vm = vm, onBack = { vm.closeXLogin() })
+    }
+    // And the Telegram panel (app bar, or automatically when a
+    // Telegram link arrives before any login).
+    if (vm.showTelegram) {
+        TelegramScreen(
+            vm = vm,
+            onBack = { vm.closeTelegram() },
+            onShowLicenses = { showLicenses = true },
+        )
+    }
+    // The Telegram attachment picker follows the panel in z-order:
+    // it only appears after a link resolves, which needs the login
+    // panel already gone.
+    if (vm.telegramPicker !is TelegramPickerUi.Hidden) {
+        TelegramPickerScreen(vm = vm, onBack = { vm.closeTelegramPicker() })
+    }
+    if (showLicenses) {
+        LicensesScreen(onBack = { showLicenses = false })
     }
     }
 }
@@ -454,9 +487,16 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (task.phase == TaskPhase.COMPLETED && task.outputUri.isNotEmpty()) {
+                    // Telegram attachments keep their own type; the
+                    // web/X outputs are always mp4, where the lookup
+                    // lands anyway.
+                    val outputMime = android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(
+                            task.outputName.substringAfterLast('.', ""),
+                        ) ?: "video/mp4"
                     TextButton(onClick = {
                         val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(Uri.parse(task.outputUri), "video/mp4")
+                            setDataAndType(Uri.parse(task.outputUri), outputMime)
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                         runCatching { context.startActivity(intent) }
@@ -467,7 +507,7 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
                     }
                     TextButton(onClick = {
                         val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "video/mp4"
+                            type = outputMime
                             putExtra(Intent.EXTRA_STREAM, Uri.parse(task.outputUri))
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }

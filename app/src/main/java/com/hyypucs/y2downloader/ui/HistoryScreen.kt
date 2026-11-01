@@ -181,7 +181,7 @@ private fun HistoryCard(
                         fileMissing()
                     } else {
                         val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(Uri.parse(entry.outputUri), "video/mp4")
+                            setDataAndType(Uri.parse(entry.outputUri), entryMimeType(entry))
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                         runCatching { context.startActivity(intent) }
@@ -197,7 +197,7 @@ private fun HistoryCard(
                         fileMissing()
                     } else {
                         val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "video/mp4"
+                            type = entryMimeType(entry)
                             putExtra(Intent.EXTRA_STREAM, Uri.parse(entry.outputUri))
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
@@ -251,7 +251,7 @@ private fun HistoryCard(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     DetailRow("제목", entry.title.ifEmpty { "-" })
-                    DetailRow("출처", if (entry.source == "x") "X (트위터)" else "웹페이지")
+                    DetailRow("출처", sourceLabel(entry.source))
                     DetailRow("페이지 주소", entry.pageUrl)
                     DetailRow("파일명", entry.outputName)
                     DetailRow("크기", formatBytes(entry.sizeBytes))
@@ -259,10 +259,10 @@ private fun HistoryCard(
                     DetailRow("완료 일시", formatCompletedAt(entry.completedAt))
                     DetailRow(
                         "변환 방식",
-                        if (entry.source == "x") {
-                            "변환 없음 (원본 mp4 그대로)"
-                        } else {
-                            remuxMethodLabel(entry.remuxMethod)
+                        when (entry.source) {
+                            "x" -> "변환 없음 (원본 mp4 그대로)"
+                            "telegram" -> "변환 없음 (원본 파일 그대로)"
+                            else -> remuxMethodLabel(entry.remuxMethod)
                         },
                     )
                     DetailRow("저장 위치", "다운로드/Y2Downloader")
@@ -332,3 +332,19 @@ private fun qualityLabel(quality: String): String = when (quality) {
     "480" -> "480p"
     else -> quality
 }
+
+private fun sourceLabel(source: String): String = when (source) {
+    "x" -> "X (트위터)"
+    "telegram" -> "텔레그램"
+    else -> "웹페이지"
+}
+
+/**
+ * The type to open/share a history file with. Web and X exports are
+ * always mp4; Telegram attachments keep their own extension, so the
+ * type follows the file name.
+ */
+private fun entryMimeType(entry: HistoryEntry): String =
+    android.webkit.MimeTypeMap.getSingleton()
+        .getMimeTypeFromExtension(entry.outputName.substringAfterLast('.', ""))
+        ?: "video/mp4"

@@ -19,7 +19,7 @@ data class HistoryEntry(
     val completedAt: Long,
     /** "ffmpeg" | "fallback" | "" (records written before v2). */
     val remuxMethod: String = "",
-    /** Where the video came from: "web" | "x" (records before v3 read as "web"). */
+    /** Where the video came from: "web" | "x" | "telegram" (records before v3 read as "web"). */
     val source: String = "web",
 )
 
@@ -41,6 +41,7 @@ object HistoryStore {
     /** HistoryEntry.source values. */
     const val SOURCE_WEB = "web"
     const val SOURCE_X = "x"
+    const val SOURCE_TELEGRAM = "telegram"
 
     private class Helper(context: Context) :
         SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
