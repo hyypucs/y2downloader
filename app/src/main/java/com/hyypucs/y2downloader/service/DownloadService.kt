@@ -20,6 +20,7 @@ import com.hyypucs.y2downloader.core.HistoryStore
 import com.hyypucs.y2downloader.core.StorageHelper
 import com.hyypucs.y2downloader.core.TaskPhase
 import com.hyypucs.y2downloader.core.Titles
+import com.hyypucs.y2downloader.hls.FfmpegRemuxer
 import com.hyypucs.y2downloader.hls.HlsEngine
 import com.hyypucs.y2downloader.hls.HlsException
 import kotlinx.coroutines.CancellationException
@@ -133,6 +134,7 @@ class DownloadService : Service() {
                 info = info,
                 quality = task.quality,
                 workDir = workDir,
+                ffmpegPath = FfmpegRemuxer.bundledPath(this),
                 isCanceled = { DownloadCenter.isCanceled(id) },
                 onProgress = { done, total, bytes, bps ->
                     DownloadCenter.update(id) { t ->

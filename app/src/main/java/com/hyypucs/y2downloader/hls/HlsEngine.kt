@@ -248,6 +248,7 @@ object HlsEngine {
         info: StreamInfo,
         quality: String,
         workDir: File,
+        ffmpegPath: String? = null,
         isCanceled: () -> Boolean,
         onProgress: (Int, Int, Long, Double) -> Unit,
     ): File = withContext(Dispatchers.IO) {
@@ -420,7 +421,45 @@ object HlsEngine {
         }
 
         val outMp4 = File(workDir, "output.mp4")
-        Remuxer.remux(videoTs, audioTs, outMp4)
+        remux(videoTs, audioTs, outMp4, ffmpegPath, isCanceled)
         outMp4
+    }
+
+    /**
+     * ffmpeg (-c copy) first: its mp4 muxer rebuilds timestamps and
+     * writes proper AAC codec config, which the MediaMuxer path got
+     * wrong on B-frame TS sources. Any ffmpeg failure falls back to
+     * the legacy [Remuxer]; the ffmpeg reason stays visible in the
+     * log, and in the thrown error when the fallback fails too.
+     */
+    private fun remux(
+        videoTs: File,
+        audioTs: File?,
+        outMp4: File,
+        ffmpegPath: String?,
+        isCanceled: () -> Boolean,
+    ) {
+        if (ffmpegPath == null) {
+            Remuxer.remux(videoTs, audioTs, outMp4)
+            return
+        }
+        try {
+            FfmpegRemuxer.remux(ffmpegPath, videoTs, audioTs, outMp4, isCanceled)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w(
+                "HlsEngine",
+                "ffmpeg remux 실패, MediaMuxer로 폴백: ${e.message}",
+            )
+            outMp4.delete()
+            try {
+                Remuxer.remux(videoTs, audioTs, outMp4)
+            } catch (fallback: Exception) {
+                throw HlsException(
+                    "변환 실패 — ffmpeg: ${e.message} / 폴백: ${fallback.message}",
+                )
+            }
+        }
     }
 }

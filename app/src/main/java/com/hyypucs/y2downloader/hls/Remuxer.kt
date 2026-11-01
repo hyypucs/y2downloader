@@ -10,6 +10,10 @@ import java.nio.ByteBuffer
  * Stream-copy remux of (f)MP4/TS segment concatenations into an mp4
  * container using only platform APIs — no re-encoding, so a 2.6GB
  * feature finishes in seconds and stays bit-exact.
+ *
+ * Fallback only: [FfmpegRemuxer] is the primary path (this muxer
+ * forces monotonic PTS and copies audio codec config verbatim, which
+ * broke sound/picture smoothness on B-frame TS sources).
  */
 object Remuxer {
 
