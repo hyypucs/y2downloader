@@ -7,18 +7,32 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
- * Stream-copy remux through the bundled static ffmpeg binary
- * (jniLibs/arm64-v8a/libffmpeg_exec.so — ffmpeg 6.1.1 from the
- * mwader/static-ffmpeg image, Alpine/musl source build, static-PIE
- * with no ELF interpreter, so it execs on Android).
+ * Stream-copy remux through the bundled ffmpeg binary
+ * (jniLibs/arm64-v8a/libffmpeg_exec.so — ffmpeg 6.1.2 release
+ * source cross-built in-house with Android NDK r27c / clang 18
+ * for arm64-v8a, API 29: a bionic-linked standalone PIE,
+ * interpreter /system/bin/linker64, DT_NEEDED only libc/libm/
+ * libdl. Minimal stream-copy component set — mpegts/mov
+ * demuxers, mp4 muxer, file/pipe protocols, h264/hevc/aac
+ * parsers + decoders (decoders are needed so find_stream_info
+ * can complete codec parameters for stream copy), the
+ * aac_adtstoasc bsf, no external libraries — 2.8 MB total.
+ * The x86_64 host build with the identical component set
+ * converted muxed-TS and split audio/video-TS samples
+ * end-to-end with the audio stream intact, verified
+ * 2026-11-01; the arm64 artifact itself was verified by
+ * ELF/INTERP inspection, as no qemu-aarch64 is available here.)
  *
  * Build history: the first bundled binary (johnvansickle 7.0.2)
  * segfaulted (rc=139) on real-world MPEG-TS inputs — reproduced
  * with its x86_64 sibling on an actual hoohootv capture, and the
  * 5.1.1/6.0.1 johnvansickle builds died the same way, so the whole
- * family was dropped. The mwader 6.1.1 arm64 build was adopted
- * after its x86_64 sibling converted that same capture end-to-end
- * with the audio stream intact (verified 2026-11-01).
+ * family was dropped. Its replacement, the mwader/static-ffmpeg
+ * 6.1.1 (Alpine/musl static-PIE), ran under adb shell but died
+ * instantly inside the app sandbox with rc=159 (SIGSYS — the
+ * app seccomp profile kills the musl/OpenMP syscall patterns),
+ * which is why the current binary is bionic-linked instead of
+ * musl-static: same libc family the sandbox is built for.
  *
  * Why not MediaMuxer (the legacy [Remuxer]): on B-frame TS sources it
  * wrote forced-monotonic PTS (+1µs clamps) and copied the audio codec
