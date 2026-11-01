@@ -136,13 +136,14 @@ class DownloadService : Service() {
                 workDir = workDir,
                 ffmpegPath = FfmpegRemuxer.bundledPath(this),
                 isCanceled = { DownloadCenter.isCanceled(id) },
-                onProgress = { done, total, bytes, bps ->
+                onProgress = { done, total, bytes, bps, estTotalBytes ->
                     DownloadCenter.update(id) { t ->
                         t.copy(
                             phase = if (done >= total && total > 0) TaskPhase.CONVERTING
                             else TaskPhase.DOWNLOADING,
                             progress = if (total > 0) done.toDouble() / total else 0.0,
                             downloadedBytes = bytes,
+                            totalBytes = if (estTotalBytes > 0) estTotalBytes else t.totalBytes,
                             speedBps = bps,
                         )
                     }
@@ -174,6 +175,7 @@ class DownloadService : Service() {
                     outputName = displayName,
                     outputUri = uri.toString(),
                     downloadedBytes = mp4.length(),
+                    totalBytes = mp4.length(),
                 )
             }
             // Persist the completion so the history screen can list

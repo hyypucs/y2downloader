@@ -37,6 +37,8 @@ data class MediaPlaylist(
     val totalDuration: Double,
     val endlist: Boolean,
     val mediaSequence: Long,
+    /** Per-segment EXTINF durations, parallel to [segments] (0.0 if absent). */
+    val durations: List<Double> = emptyList(),
 )
 
 private data class SegmentJob(
@@ -45,6 +47,10 @@ private data class SegmentJob(
     val keyBytes: ByteArray?,
     val iv: ByteArray?,
     val outFile: File,
+    /** EXTINF duration of this segment, for total-size estimation. */
+    val duration: Double = 0.0,
+    /** Estimator stream slot: 0 = video, 1 = separate audio rendition. */
+    val stream: Int = 0,
 )
 
 /**
@@ -110,11 +116,13 @@ object HlsEngine {
     fun parseMedia(text: String, base: String): MediaPlaylist {
         val segments = mutableListOf<String>()
         val keys = mutableListOf<RawKey?>()
+        val durations = mutableListOf<Double>()
         var currentKey: RawKey? = null
         var initSegment: String? = null
         var total = 0.0
         var endlist = false
         var mediaSequence = 0L
+        var pendingDuration = 0.0
         for (raw in text.lines()) {
             val ln = raw.trim()
             when {
@@ -129,16 +137,21 @@ object HlsEngine {
                 }
                 ln.startsWith("#EXT-X-MAP:") ->
                     initSegment = attr(ln, "URI")?.let { resolve(base, it) }
-                ln.startsWith("#EXTINF:") ->
-                    total += ln.substringAfter(':').substringBefore(',').toDoubleOrNull() ?: 0.0
+                ln.startsWith("#EXTINF:") -> {
+                    pendingDuration =
+                        ln.substringAfter(':').substringBefore(',').toDoubleOrNull() ?: 0.0
+                    total += pendingDuration
+                }
                 ln.startsWith("#EXT-X-ENDLIST") -> endlist = true
                 ln.isNotEmpty() && !ln.startsWith("#") -> {
                     segments.add(resolve(base, ln))
                     keys.add(currentKey)
+                    durations.add(pendingDuration)
+                    pendingDuration = 0.0
                 }
             }
         }
-        return MediaPlaylist(segments, keys, initSegment, total, endlist, mediaSequence)
+        return MediaPlaylist(segments, keys, initSegment, total, endlist, mediaSequence, durations)
     }
 
     // ---------- HTTP helpers ----------
@@ -242,7 +255,8 @@ object HlsEngine {
     /**
      * Download [info]'s stream into [workDir] and remux to output.mp4.
      * Segment files already present in [workDir] are reused (resume).
-     * [onProgress] reports (doneSegments, totalSegments, bytes, bps).
+     * [onProgress] reports (doneSegments, totalSegments, bytes, bps,
+     * estimatedTotalBytes) — the estimate is 0 while unknown.
      */
     suspend fun download(
         info: StreamInfo,
@@ -250,7 +264,7 @@ object HlsEngine {
         workDir: File,
         ffmpegPath: String? = null,
         isCanceled: () -> Boolean,
-        onProgress: (Int, Int, Long, Double) -> Unit,
+        onProgress: (Int, Int, Long, Double, Long) -> Unit,
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
         val topText = fetchText(info.streamUrl, info)
@@ -258,11 +272,13 @@ object HlsEngine {
 
         var videoUrl = info.streamUrl
         var audioUrl: String? = null
+        var videoBandwidth = 0L
         if (topText.contains("#EXT-X-STREAM-INF")) {
             val (variants, audioGroups) = parseMaster(topText, info.streamUrl)
             if (variants.isEmpty()) throw HlsException("재생목록에서 화질 정보를 찾지 못했습니다")
             val chosen = selectVariant(variants, quality)
             videoUrl = chosen.url
+            videoBandwidth = chosen.bandwidth
             audioUrl = chosen.audioGroup?.let { audioGroups[it] }
         }
 
@@ -272,6 +288,16 @@ object HlsEngine {
         if (!videoMedia.endlist) throw HlsException("라이브 스트림은 지원하지 않습니다 (종료된 VOD만 가능)")
         if (videoMedia.segments.isEmpty()) throw HlsException("재생목록에 세그먼트가 없습니다")
         val audioMedia = audioUrl?.let { parseMedia(fetchText(it, info), it) }
+
+        // Total-size estimation: the video rendition extrapolates
+        // from its declared BANDWIDTH; a separate audio rendition
+        // declares none in HLS and joins via its measured rate.
+        val estimator = SizeEstimator(
+            listOfNotNull(
+                SizeEstimator.Stream(videoMedia.totalDuration, videoBandwidth),
+                audioMedia?.let { SizeEstimator.Stream(it.totalDuration, 0L) },
+            ),
+        )
 
         // Resolve every referenced key once.
         val keyCache = mutableMapOf<String, ByteArray>()
@@ -286,7 +312,7 @@ object HlsEngine {
             }
         }
 
-        fun jobsFor(media: MediaPlaylist, dirName: String): List<SegmentJob> {
+        fun jobsFor(media: MediaPlaylist, dirName: String, stream: Int): List<SegmentJob> {
             val dir = File(workDir, dirName).apply { mkdirs() }
             return media.segments.mapIndexed { idx, url ->
                 val raw = media.keys.getOrNull(idx)
@@ -299,12 +325,14 @@ object HlsEngine {
                             ?: sequenceIv(media.mediaSequence + idx)
                     },
                     outFile = File(dir, "%06d.ts".format(idx)),
+                    duration = media.durations.getOrElse(idx) { 0.0 },
+                    stream = stream,
                 )
             }
         }
 
-        val videoJobs = jobsFor(videoMedia, "vseg")
-        val audioJobs = audioMedia?.let { jobsFor(it, "aseg") } ?: emptyList()
+        val videoJobs = jobsFor(videoMedia, "vseg", 0)
+        val audioJobs = audioMedia?.let { jobsFor(it, "aseg", 1) } ?: emptyList()
         val allJobs = videoJobs + audioJobs
         val totalCount = allJobs.size
 
@@ -323,8 +351,20 @@ object HlsEngine {
                 lastTime = now
                 lastBytes = doneBytes
             }
-            onProgress(doneCount, totalCount, doneBytes, speed)
+            onProgress(doneCount, totalCount, doneBytes, speed, estimator.currentEstimate())
         }
+
+        fun noteSegmentDone(job: SegmentJob) {
+            doneCount++
+            val len = job.outFile.length()
+            doneBytes += len
+            estimator.onSegmentDone(job.stream, len, job.duration)
+            emitProgress()
+        }
+
+        // Publish the initial (declared-bandwidth) estimate up front
+        // so the UI can show a total before the first segment lands.
+        emitProgress()
 
         // Init segments (fMP4) are stored unencrypted, ahead of the data.
         suspend fun fetchInit(media: MediaPlaylist, name: String): File? {
@@ -344,11 +384,7 @@ object HlsEngine {
                     semaphore.withPermit {
                         if (isCanceled()) throw CancellationException("canceled")
                         if (job.outFile.exists() && job.outFile.length() > 0) {
-                            synchronized(lock) {
-                                doneCount++
-                                doneBytes += job.outFile.length()
-                                emitProgress()
-                            }
+                            synchronized(lock) { noteSegmentDone(job) }
                             return@async
                         }
                         var lastError: Exception? = null
@@ -391,11 +427,7 @@ object HlsEngine {
                                     (lastError.message ?: "네트워크 오류"),
                             )
                         }
-                        synchronized(lock) {
-                            doneCount++
-                            doneBytes += job.outFile.length()
-                            emitProgress()
-                        }
+                        synchronized(lock) { noteSegmentDone(job) }
                     }
                 }
             }

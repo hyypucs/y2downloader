@@ -385,6 +385,8 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
                 Text(
                     if (task.phase == TaskPhase.CONVERTING) {
                         "mp4로 변환 중…"
+                    } else if (task.totalBytes > 0) {
+                        "${(task.progress * 100).toInt()}% · ${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)} · ${formatSpeed(task.speedBps)}"
                     } else {
                         "${(task.progress * 100).toInt()}% · ${formatBytes(task.downloadedBytes)} · ${formatSpeed(task.speedBps)}"
                     },
