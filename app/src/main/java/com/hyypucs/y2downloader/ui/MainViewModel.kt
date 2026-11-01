@@ -21,6 +21,10 @@ import com.hyypucs.y2downloader.core.UrlPolicy
 import com.hyypucs.y2downloader.extract.ExtractException
 import com.hyypucs.y2downloader.extract.Extractor
 import com.hyypucs.y2downloader.service.DownloadService
+import com.hyypucs.y2downloader.x.XExtractor
+import com.hyypucs.y2downloader.x.XLoginRequiredException
+import com.hyypucs.y2downloader.x.XSession
+import com.hyypucs.y2downloader.x.XUrls
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -35,6 +39,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var inputError by mutableStateOf<String?>(null)
     var suggestedUrl by mutableStateOf<String?>(null)
 
+    /** Whether the X login panel is showing (menu or login-required). */
+    var showXLogin by mutableStateOf(false)
+
+    /** Whether an X session exists in the WebView cookie store. */
+    var xLoggedIn by mutableStateOf(false)
+
     val tasks: StateFlow<List<DownloadTask>> = DownloadCenter.tasks
 
     /** Persisted completed downloads (survives app restarts). */
@@ -46,12 +56,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var webViewRef: java.lang.ref.WeakReference<WebView>? = null
     private val extractor = Extractor { webViewRef?.get() }
+    private val xExtractor = XExtractor()
     private val extractionJobs = mutableMapOf<String, Job>()
 
     init {
         // Chrome network stack for TLS-fingerprint-gated CDNs.
         CronetHttp.init(app)
         HistoryStore.init(app)
+        refreshXLogin()
+    }
+
+    // ---------------- X session ----------------
+
+    fun refreshXLogin() {
+        xLoggedIn = runCatching { XSession.isLoggedIn() }.getOrDefault(false)
+    }
+
+    fun openXLogin() {
+        refreshXLogin()
+        showXLogin = true
+    }
+
+    fun closeXLogin() {
+        showXLogin = false
+        refreshXLogin()
+    }
+
+    fun logoutX() {
+        XSession.logout()
+        refreshXLogin()
     }
 
     fun attachWebView(wv: WebView?) {
@@ -220,12 +253,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(phase = TaskPhase.EXTRACTING, detail = "페이지 확인 중…")
             }
             try {
-                // The extraction panel (and its WebView) appears in the
-                // UI as soon as the phase flips — give it a moment to
+                // X post links take their own path (GraphQL with the
+                // in-app login session, no WebView extraction); every
+                // other page goes through the regular stages. The
+                // extraction panel (and its WebView) appears in the UI
+                // as soon as the phase flips — give it a moment to
                 // attach before the WebView stage needs it. The static
                 // stage runs first anyway.
-                val info = extractor.extract(task.pageUrl) { phaseText ->
-                    DownloadCenter.update(id) { it.copy(detail = phaseText) }
+                val info = if (XUrls.isTweetUrl(task.pageUrl)) {
+                    xExtractor.extract(task.pageUrl, task.quality) { phaseText ->
+                        DownloadCenter.update(id) { it.copy(detail = phaseText) }
+                    }
+                } else {
+                    extractor.extract(task.pageUrl) { phaseText ->
+                        DownloadCenter.update(id) { it.copy(detail = phaseText) }
+                    }
                 }
                 if (DownloadCenter.isCanceled(id)) return@launch
                 DownloadCenter.streams[id] = info
@@ -251,6 +293,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: CancellationException) {
                 // CANCELED phase was set by cancelTask.
+            } catch (e: XLoginRequiredException) {
+                if (!DownloadCenter.isCanceled(id)) {
+                    DownloadCenter.update(id) {
+                        it.copy(phase = TaskPhase.FAILED, error = e.message ?: "X 로그인이 필요합니다", detail = "")
+                    }
+                    // Bring the login panel up right away so one tap
+                    // on 재시도 after logging in finishes the flow.
+                    showXLogin = true
+                }
             } catch (e: ExtractException) {
                 if (!DownloadCenter.isCanceled(id)) {
                     DownloadCenter.update(id) {

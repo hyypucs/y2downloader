@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
@@ -106,6 +107,17 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = { vm.openXLogin() }) {
+                        Icon(
+                            Icons.Filled.AccountCircle,
+                            contentDescription = if (vm.xLoggedIn) "X 로그인됨" else "X 로그인",
+                            tint = if (vm.xLoggedIn) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                     IconButton(onClick = { showHistory = true }) {
                         Icon(Icons.Filled.History, contentDescription = "다운로드 히스토리")
                     }
@@ -172,6 +184,11 @@ fun MainScreen(vm: MainViewModel) {
     // (and a running extraction's WebView) stays composed beneath.
     if (showHistory) {
         HistoryScreen(vm = vm, onBack = { showHistory = false })
+    }
+    // Same for the X login panel (opened from the app bar, or
+    // automatically when an X task finds no session).
+    if (vm.showXLogin) {
+        XLoginScreen(vm = vm, onBack = { vm.closeXLogin() })
     }
     }
 }

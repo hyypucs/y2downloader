@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import com.hyypucs.y2downloader.MainActivity
 import com.hyypucs.y2downloader.core.CronetHttp
+import com.hyypucs.y2downloader.core.DirectDownloader
 import com.hyypucs.y2downloader.core.DownloadCenter
 import com.hyypucs.y2downloader.core.HistoryEntry
 import com.hyypucs.y2downloader.core.HistoryStore
@@ -131,13 +132,8 @@ class DownloadService : Service() {
         var lastNotifAt = 0L
         var remuxMethod = ""
         try {
-            val mp4 = HlsEngine.download(
-                info = info,
-                quality = task.quality,
-                workDir = workDir,
-                ffmpegPath = FfmpegRemuxer.bundledPath(this),
-                isCanceled = { DownloadCenter.isCanceled(id) },
-                onProgress = { done, total, bytes, bps, estTotalBytes ->
+            val onProgress: (Int, Int, Long, Double, Long) -> Unit =
+                { done, total, bytes, bps, estTotalBytes ->
                     DownloadCenter.update(id) { t ->
                         t.copy(
                             phase = if (done >= total && total > 0) TaskPhase.CONVERTING
@@ -153,12 +149,30 @@ class DownloadService : Service() {
                         lastNotifAt = now
                         notifyProgress(task.title, if (total > 0) done * 100 / total else 0)
                     }
-                },
-                onRemuxMethod = { method ->
-                    remuxMethod = method
-                    DownloadCenter.update(id) { it.copy(remuxMethod = method) }
-                },
-            )
+                }
+            // A direct file (X mp4) streams straight to disk; an HLS
+            // stream goes through segment download + remux as before.
+            val mp4 = if (info.directFile) {
+                DirectDownloader.download(
+                    info = info,
+                    workDir = workDir,
+                    isCanceled = { DownloadCenter.isCanceled(id) },
+                    onProgress = onProgress,
+                )
+            } else {
+                HlsEngine.download(
+                    info = info,
+                    quality = task.quality,
+                    workDir = workDir,
+                    ffmpegPath = FfmpegRemuxer.bundledPath(this),
+                    isCanceled = { DownloadCenter.isCanceled(id) },
+                    onProgress = onProgress,
+                    onRemuxMethod = { method ->
+                        remuxMethod = method
+                        DownloadCenter.update(id) { it.copy(remuxMethod = method) }
+                    },
+                )
+            }
             if (DownloadCenter.isCanceled(id)) return
             val base = Titles.fileBaseName(
                 DownloadCenter.get(id)?.title?.ifEmpty { info.title } ?: info.title,
@@ -197,6 +211,8 @@ class DownloadService : Service() {
                     sizeBytes = mp4.length(),
                     completedAt = System.currentTimeMillis(),
                     remuxMethod = remuxMethod,
+                    source = if (info.via == "x") HistoryStore.SOURCE_X
+                    else HistoryStore.SOURCE_WEB,
                 ),
             )
             notifyCompleted(displayName, uri)

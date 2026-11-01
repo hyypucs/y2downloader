@@ -56,6 +56,12 @@ data class StreamInfo(
     val cookie: String,
     val userAgent: String,
     val isDash: Boolean = false,
-    /** Which extractor stage found it: "direct" | "static" | "webview". */
+    /** Which extractor stage found it: "direct" | "static" | "webview" | "session" | "x". */
     val via: String = "",
+    /**
+     * The stream URL is a complete file (a progressive mp4), not a
+     * playlist: the service streams it straight to disk — no segment
+     * download, no remux. Set by the X extractor for twimg mp4s.
+     */
+    val directFile: Boolean = false,
 )

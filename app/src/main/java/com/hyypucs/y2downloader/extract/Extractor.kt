@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
-class ExtractException(message: String) : Exception(message)
+open class ExtractException(message: String) : Exception(message)
 
 /**
  * Locates the playable stream behind a page URL, in three stages of

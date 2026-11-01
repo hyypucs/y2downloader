@@ -251,12 +251,20 @@ private fun HistoryCard(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     DetailRow("제목", entry.title.ifEmpty { "-" })
+                    DetailRow("출처", if (entry.source == "x") "X (트위터)" else "웹페이지")
                     DetailRow("페이지 주소", entry.pageUrl)
                     DetailRow("파일명", entry.outputName)
                     DetailRow("크기", formatBytes(entry.sizeBytes))
                     DetailRow("화질", qualityLabel(entry.quality))
                     DetailRow("완료 일시", formatCompletedAt(entry.completedAt))
-                    DetailRow("변환 방식", remuxMethodLabel(entry.remuxMethod))
+                    DetailRow(
+                        "변환 방식",
+                        if (entry.source == "x") {
+                            "변환 없음 (원본 mp4 그대로)"
+                        } else {
+                            remuxMethodLabel(entry.remuxMethod)
+                        },
+                    )
                     DetailRow("저장 위치", "다운로드/Y2Downloader")
                 }
             },

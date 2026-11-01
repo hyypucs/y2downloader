@@ -19,6 +19,8 @@ data class HistoryEntry(
     val completedAt: Long,
     /** "ffmpeg" | "fallback" | "" (records written before v2). */
     val remuxMethod: String = "",
+    /** Where the video came from: "web" | "x" (records before v3 read as "web"). */
+    val source: String = "web",
 )
 
 /**
@@ -33,8 +35,12 @@ data class HistoryEntry(
 object HistoryStore {
 
     private const val DB_NAME = "y2downloader.db"
-    private const val DB_VERSION = 2
+    private const val DB_VERSION = 3
     private const val TABLE = "history"
+
+    /** HistoryEntry.source values. */
+    const val SOURCE_WEB = "web"
+    const val SOURCE_X = "x"
 
     private class Helper(context: Context) :
         SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
@@ -49,7 +55,8 @@ object HistoryStore {
                     "output_uri TEXT NOT NULL UNIQUE, " +
                     "size_bytes INTEGER NOT NULL, " +
                     "completed_at INTEGER NOT NULL, " +
-                    "remux_method TEXT NOT NULL DEFAULT '')",
+                    "remux_method TEXT NOT NULL DEFAULT '', " +
+                    "source TEXT NOT NULL DEFAULT 'web')",
             )
         }
 
@@ -60,6 +67,13 @@ object HistoryStore {
                 // tracking and keep the empty default.
                 db.execSQL(
                     "ALTER TABLE $TABLE ADD COLUMN remux_method TEXT NOT NULL DEFAULT ''",
+                )
+            }
+            if (oldVersion < 3) {
+                // v3: record where each download came from (web page
+                // vs X post). Everything before X support is "web".
+                db.execSQL(
+                    "ALTER TABLE $TABLE ADD COLUMN source TEXT NOT NULL DEFAULT 'web'",
                 )
             }
         }
@@ -94,6 +108,7 @@ object HistoryStore {
             put("size_bytes", entry.sizeBytes)
             put("completed_at", entry.completedAt)
             put("remux_method", entry.remuxMethod)
+            put("source", entry.source)
         }
         // output_uri conflict → the existing record wins.
         db.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_IGNORE)
@@ -124,7 +139,7 @@ object HistoryStore {
             arrayOf(
                 "id", "title", "page_url", "quality",
                 "output_name", "output_uri", "size_bytes", "completed_at",
-                "remux_method",
+                "remux_method", "source",
             ),
             null, null, null, null,
             "completed_at DESC, rowid DESC",
@@ -140,6 +155,7 @@ object HistoryStore {
                     sizeBytes = c.getLong(6),
                     completedAt = c.getLong(7),
                     remuxMethod = c.getString(8) ?: "",
+                    source = c.getString(9) ?: SOURCE_WEB,
                 )
             }
         }
