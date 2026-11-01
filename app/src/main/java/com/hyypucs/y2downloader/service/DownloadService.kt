@@ -129,6 +129,7 @@ class DownloadService : Service() {
             it.copy(phase = TaskPhase.DOWNLOADING, detail = "", error = "")
         }
         var lastNotifAt = 0L
+        var remuxMethod = ""
         try {
             val mp4 = HlsEngine.download(
                 info = info,
@@ -152,6 +153,10 @@ class DownloadService : Service() {
                         lastNotifAt = now
                         notifyProgress(task.title, if (total > 0) done * 100 / total else 0)
                     }
+                },
+                onRemuxMethod = { method ->
+                    remuxMethod = method
+                    DownloadCenter.update(id) { it.copy(remuxMethod = method) }
                 },
             )
             if (DownloadCenter.isCanceled(id)) return
@@ -191,6 +196,7 @@ class DownloadService : Service() {
                     outputUri = uri.toString(),
                     sizeBytes = mp4.length(),
                     completedAt = System.currentTimeMillis(),
+                    remuxMethod = remuxMethod,
                 ),
             )
             notifyCompleted(displayName, uri)

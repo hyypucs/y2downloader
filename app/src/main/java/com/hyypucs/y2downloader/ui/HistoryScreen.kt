@@ -48,6 +48,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hyypucs.y2downloader.core.HistoryEntry
+import com.hyypucs.y2downloader.core.REMUX_FALLBACK
+import com.hyypucs.y2downloader.core.REMUX_FFMPEG
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -163,6 +165,13 @@ private fun HistoryCard(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
+            if (entry.remuxMethod == REMUX_FALLBACK) {
+                Text(
+                    "폴백 변환 (소리가 안 나올 수 있어요)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -247,6 +256,7 @@ private fun HistoryCard(
                     DetailRow("크기", formatBytes(entry.sizeBytes))
                     DetailRow("화질", qualityLabel(entry.quality))
                     DetailRow("완료 일시", formatCompletedAt(entry.completedAt))
+                    DetailRow("변환 방식", remuxMethodLabel(entry.remuxMethod))
                     DetailRow("저장 위치", "다운로드/Y2Downloader")
                 }
             },
@@ -300,6 +310,12 @@ private fun DetailRow(label: String, value: String) {
 
 private fun formatCompletedAt(millis: Long): String =
     SimpleDateFormat("yyyy. M. d. HH:mm", Locale.KOREAN).format(Date(millis))
+
+private fun remuxMethodLabel(method: String): String = when (method) {
+    REMUX_FFMPEG -> "ffmpeg"
+    REMUX_FALLBACK -> "폴백 변환 (MediaMuxer — 소리가 안 나올 수 있어요)"
+    else -> "기록 없음"
+}
 
 private fun qualityLabel(quality: String): String = when (quality) {
     "best" -> "최고화질"

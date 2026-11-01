@@ -17,6 +17,8 @@ data class HistoryEntry(
     val outputUri: String,
     val sizeBytes: Long,
     val completedAt: Long,
+    /** "ffmpeg" | "fallback" | "" (records written before v2). */
+    val remuxMethod: String = "",
 )
 
 /**
@@ -31,7 +33,7 @@ data class HistoryEntry(
 object HistoryStore {
 
     private const val DB_NAME = "y2downloader.db"
-    private const val DB_VERSION = 1
+    private const val DB_VERSION = 2
     private const val TABLE = "history"
 
     private class Helper(context: Context) :
@@ -46,12 +48,20 @@ object HistoryStore {
                     "output_name TEXT NOT NULL, " +
                     "output_uri TEXT NOT NULL UNIQUE, " +
                     "size_bytes INTEGER NOT NULL, " +
-                    "completed_at INTEGER NOT NULL)",
+                    "completed_at INTEGER NOT NULL, " +
+                    "remux_method TEXT NOT NULL DEFAULT '')",
             )
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            // v1 is the first schema; nothing to migrate yet.
+            if (oldVersion < 2) {
+                // v2: record how each mp4 was remuxed (ffmpeg vs the
+                // MediaMuxer fallback). Rows written by v1 predate the
+                // tracking and keep the empty default.
+                db.execSQL(
+                    "ALTER TABLE $TABLE ADD COLUMN remux_method TEXT NOT NULL DEFAULT ''",
+                )
+            }
         }
     }
 
@@ -83,6 +93,7 @@ object HistoryStore {
             put("output_uri", entry.outputUri)
             put("size_bytes", entry.sizeBytes)
             put("completed_at", entry.completedAt)
+            put("remux_method", entry.remuxMethod)
         }
         // output_uri conflict → the existing record wins.
         db.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_IGNORE)
@@ -113,6 +124,7 @@ object HistoryStore {
             arrayOf(
                 "id", "title", "page_url", "quality",
                 "output_name", "output_uri", "size_bytes", "completed_at",
+                "remux_method",
             ),
             null, null, null, null,
             "completed_at DESC, rowid DESC",
@@ -127,6 +139,7 @@ object HistoryStore {
                     outputUri = c.getString(5),
                     sizeBytes = c.getLong(6),
                     completedAt = c.getLong(7),
+                    remuxMethod = c.getString(8) ?: "",
                 )
             }
         }

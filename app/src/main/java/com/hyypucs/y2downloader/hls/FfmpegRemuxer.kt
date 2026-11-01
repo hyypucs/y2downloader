@@ -8,8 +8,17 @@ import kotlin.concurrent.thread
 
 /**
  * Stream-copy remux through the bundled static ffmpeg binary
- * (jniLibs/arm64-v8a/libffmpeg_exec.so — ffmpeg 7.0.2, johnvansickle
- * static build, fully statically linked so it execs on Android).
+ * (jniLibs/arm64-v8a/libffmpeg_exec.so — ffmpeg 6.1.1 from the
+ * mwader/static-ffmpeg image, Alpine/musl source build, static-PIE
+ * with no ELF interpreter, so it execs on Android).
+ *
+ * Build history: the first bundled binary (johnvansickle 7.0.2)
+ * segfaulted (rc=139) on real-world MPEG-TS inputs — reproduced
+ * with its x86_64 sibling on an actual hoohootv capture, and the
+ * 5.1.1/6.0.1 johnvansickle builds died the same way, so the whole
+ * family was dropped. The mwader 6.1.1 arm64 build was adopted
+ * after its x86_64 sibling converted that same capture end-to-end
+ * with the audio stream intact (verified 2026-11-01).
  *
  * Why not MediaMuxer (the legacy [Remuxer]): on B-frame TS sources it
  * wrote forced-monotonic PTS (+1µs clamps) and copied the audio codec

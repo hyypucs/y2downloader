@@ -27,6 +27,13 @@ data class DownloadTask(
     val detail: String = "",
     val streamUrl: String = "",
     val outputName: String = "",
+    /**
+     * How output.mp4 was remuxed: [REMUX_FFMPEG] or [REMUX_FALLBACK]
+     * (legacy MediaMuxer after an ffmpeg failure). Empty until the
+     * conversion ran. Surfaced in the UI so a fallback conversion is
+     * never mistaken for a clean ffmpeg one.
+     */
+    val remuxMethod: String = "",
     /** MediaStore content URI of the finished mp4 (COMPLETED only). */
     val outputUri: String = "",
     val error: String = "",
@@ -36,6 +43,10 @@ data class DownloadTask(
         get() = phase == TaskPhase.EXTRACTING || phase == TaskPhase.DOWNLOADING ||
             phase == TaskPhase.CONVERTING || phase == TaskPhase.QUEUED
 }
+
+/** Remux method tags recorded on [DownloadTask.remuxMethod]. */
+const val REMUX_FFMPEG = "ffmpeg"
+const val REMUX_FALLBACK = "fallback"
 
 /** A stream located on a page, with everything the downloader needs to fetch it. */
 data class StreamInfo(

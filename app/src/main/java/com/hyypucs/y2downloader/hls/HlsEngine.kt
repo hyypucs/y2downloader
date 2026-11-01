@@ -2,6 +2,8 @@ package com.hyypucs.y2downloader.hls
 
 import com.hyypucs.y2downloader.core.CronetHttp
 import com.hyypucs.y2downloader.core.Http
+import com.hyypucs.y2downloader.core.REMUX_FALLBACK
+import com.hyypucs.y2downloader.core.REMUX_FFMPEG
 import com.hyypucs.y2downloader.core.StreamInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -265,6 +267,7 @@ object HlsEngine {
         ffmpegPath: String? = null,
         isCanceled: () -> Boolean,
         onProgress: (Int, Int, Long, Double, Long) -> Unit,
+        onRemuxMethod: (String) -> Unit = {},
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
         val topText = fetchText(info.streamUrl, info)
@@ -453,7 +456,7 @@ object HlsEngine {
         }
 
         val outMp4 = File(workDir, "output.mp4")
-        remux(videoTs, audioTs, outMp4, ffmpegPath, isCanceled)
+        onRemuxMethod(remux(videoTs, audioTs, outMp4, ffmpegPath, isCanceled))
         outMp4
     }
 
@@ -463,6 +466,11 @@ object HlsEngine {
      * wrong on B-frame TS sources. Any ffmpeg failure falls back to
      * the legacy [Remuxer]; the ffmpeg reason stays visible in the
      * log, and in the thrown error when the fallback fails too.
+     *
+     * Returns which path produced the file ([REMUX_FFMPEG] or
+     * [REMUX_FALLBACK]) so the caller can record it on the task —
+     * a fallback result must never look identical to a clean one,
+     * because the fallback is known to produce silent mp4s.
      */
     private fun remux(
         videoTs: File,
@@ -470,13 +478,14 @@ object HlsEngine {
         outMp4: File,
         ffmpegPath: String?,
         isCanceled: () -> Boolean,
-    ) {
+    ): String {
         if (ffmpegPath == null) {
             Remuxer.remux(videoTs, audioTs, outMp4)
-            return
+            return REMUX_FALLBACK
         }
         try {
             FfmpegRemuxer.remux(ffmpegPath, videoTs, audioTs, outMp4, isCanceled)
+            return REMUX_FFMPEG
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -492,6 +501,7 @@ object HlsEngine {
                     "변환 실패 — ffmpeg: ${e.message} / 폴백: ${fallback.message}",
                 )
             }
+            return REMUX_FALLBACK
         }
     }
 }

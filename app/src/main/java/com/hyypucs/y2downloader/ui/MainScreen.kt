@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.hyypucs.y2downloader.core.DownloadTask
+import com.hyypucs.y2downloader.core.REMUX_FALLBACK
 import com.hyypucs.y2downloader.core.TaskPhase
 
 private val QUALITY_OPTIONS = listOf(
@@ -406,6 +407,22 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (task.remuxMethod == REMUX_FALLBACK) {
+                    // The fallback (MediaMuxer) path is known to
+                    // produce mp4s with missing sound on some
+                    // sources — never let it pass as a clean result.
+                    Surface(
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                        contentColor = MaterialTheme.colorScheme.error,
+                        shape = RoundedCornerShape(50),
+                    ) {
+                        Text(
+                            "폴백 변환 (소리가 안 나올 수 있어요)",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
             }
             if (task.error.isNotEmpty()) {
                 Text(
