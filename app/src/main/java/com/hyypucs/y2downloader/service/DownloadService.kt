@@ -15,6 +15,8 @@ import android.os.PowerManager
 import com.hyypucs.y2downloader.MainActivity
 import com.hyypucs.y2downloader.core.CronetHttp
 import com.hyypucs.y2downloader.core.DownloadCenter
+import com.hyypucs.y2downloader.core.HistoryEntry
+import com.hyypucs.y2downloader.core.HistoryStore
 import com.hyypucs.y2downloader.core.StorageHelper
 import com.hyypucs.y2downloader.core.TaskPhase
 import com.hyypucs.y2downloader.core.Titles
@@ -49,6 +51,7 @@ class DownloadService : Service() {
         super.onCreate()
         // Downloads may run without the UI process having inited it.
         CronetHttp.init(this)
+        HistoryStore.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -171,6 +174,21 @@ class DownloadService : Service() {
                     downloadedBytes = mp4.length(),
                 )
             }
+            // Persist the completion so the history screen can list
+            // it after the app (and this in-memory task) is gone.
+            HistoryStore.add(
+                HistoryEntry(
+                    id = id,
+                    title = DownloadCenter.get(id)?.title?.ifEmpty { info.title }
+                        ?: info.title,
+                    pageUrl = task.pageUrl,
+                    quality = task.quality,
+                    outputName = displayName,
+                    outputUri = uri.toString(),
+                    sizeBytes = mp4.length(),
+                    completedAt = System.currentTimeMillis(),
+                ),
+            )
             notifyCompleted(displayName, uri)
             workDir.deleteRecursively()
         } catch (e: CancellationException) {

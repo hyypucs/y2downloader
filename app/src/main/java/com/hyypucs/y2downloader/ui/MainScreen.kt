@@ -7,6 +7,7 @@ import android.net.Uri
 import android.webkit.WebView
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
@@ -78,27 +80,36 @@ fun MainScreen(vm: MainViewModel) {
     val tasks by vm.tasks.collectAsStateWithLifecycle()
     val extracting = tasks.firstOrNull { it.phase == TaskPhase.EXTRACTING }
     val context = LocalContext.current
+    var showHistory by rememberSaveable { mutableStateOf(false) }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         topBar = {
-            TopAppBar(title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.Download,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.padding(7.dp),
-                        )
+            TopAppBar(
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Download,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.padding(7.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text("Y2 Downloader")
                     }
-                    Spacer(Modifier.width(10.dp))
-                    Text("Y2 Downloader")
-                }
-            })
+                },
+                actions = {
+                    IconButton(onClick = { showHistory = true }) {
+                        Icon(Icons.Filled.History, contentDescription = "다운로드 히스토리")
+                    }
+                },
+            )
         },
     ) { padding ->
         Column(
@@ -155,6 +166,12 @@ fun MainScreen(vm: MainViewModel) {
                 }
             }
         }
+    }
+    // History is an overlay, not a replacement: the main content
+    // (and a running extraction's WebView) stays composed beneath.
+    if (showHistory) {
+        HistoryScreen(vm = vm, onBack = { showHistory = false })
+    }
     }
 }
 

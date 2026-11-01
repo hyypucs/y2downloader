@@ -13,6 +13,8 @@ import androidx.lifecycle.viewModelScope
 import com.hyypucs.y2downloader.core.CronetHttp
 import com.hyypucs.y2downloader.core.DownloadCenter
 import com.hyypucs.y2downloader.core.DownloadTask
+import com.hyypucs.y2downloader.core.HistoryEntry
+import com.hyypucs.y2downloader.core.HistoryStore
 import com.hyypucs.y2downloader.core.StorageHelper
 import com.hyypucs.y2downloader.core.TaskPhase
 import com.hyypucs.y2downloader.core.UrlPolicy
@@ -35,6 +37,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val tasks: StateFlow<List<DownloadTask>> = DownloadCenter.tasks
 
+    /** Persisted completed downloads (survives app restarts). */
+    val history: StateFlow<List<HistoryEntry>> = HistoryStore.entries
+
     // WeakReference: the ViewModel outlives the Activity, so a strong
     // reference would pin the destroyed Activity (and its context)
     // after rotation or finish.
@@ -46,6 +51,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     init {
         // Chrome network stack for TLS-fingerprint-gated CDNs.
         CronetHttp.init(app)
+        HistoryStore.init(app)
     }
 
     fun attachWebView(wv: WebView?) {
@@ -151,12 +157,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun deleteTask(id: String, deleteFile: Boolean = false) {
         extractionJobs[id]?.cancel()
-        val outputUri = if (deleteFile) {
-            DownloadCenter.get(id)?.outputUri.orEmpty()
-        } else {
-            ""
-        }
+        val task = DownloadCenter.get(id)
+        val outputUri = if (deleteFile) task?.outputUri.orEmpty() else ""
+        // The history record for the same export goes with the task,
+        // so the download is not listed in two places with one of
+        // them dangling (matched by output URI).
+        val historyUri = task?.outputUri.orEmpty()
         DownloadCenter.remove(id)
+        if (historyUri.isNotEmpty()) HistoryStore.removeByUri(historyUri)
         val dir = StorageHelper.workDir(getApplication(), id)
         viewModelScope.launch {
             if (outputUri.isNotEmpty()) {
@@ -167,6 +175,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             runCatching { dir.deleteRecursively() }
         }
+    }
+
+    // ---------------- history ----------------
+
+    /**
+     * Removes one history record. The exported mp4 is deleted only
+     * when [deleteFile] is set; a failed file delete (already gone)
+     * never blocks the record removal. The current session's task
+     * list is left as-is.
+     */
+    fun deleteHistory(entry: HistoryEntry, deleteFile: Boolean) {
+        HistoryStore.removeById(entry.id)
+        if (deleteFile && entry.outputUri.isNotEmpty()) {
+            val uri = Uri.parse(entry.outputUri)
+            viewModelScope.launch {
+                runCatching {
+                    getApplication<Application>().contentResolver.delete(uri, null, null)
+                }
+            }
+        }
+    }
+
+    /**
+     * "다시 받기": queue a fresh download of a history item's page
+     * with its original quality. Works even when the exported file
+     * was deleted — everything needed (page URL + quality) is in
+     * the record itself.
+     */
+    fun redownload(entry: HistoryEntry) {
+        val task = DownloadTask(
+            id = UUID.randomUUID().toString().replace("-", "").take(12),
+            pageUrl = entry.pageUrl,
+            quality = entry.quality,
+        )
+        DownloadCenter.add(task)
+        runExtraction(task.id)
     }
 
     private fun runExtraction(id: String) {
