@@ -54,6 +54,17 @@ android {
         }
     }
 
+    // The bundled ffmpeg (jniLibs/arm64-v8a/libffmpeg_exec.so) is executed
+    // as a standalone binary via ProcessBuilder, so it must be extracted
+    // to a real file under nativeLibraryDir at install time. Without
+    // legacy packaging the .so stays inside the APK, the file never
+    // exists, and every remux silently falls back to MediaMuxer.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     buildFeatures {
         compose = true
     }
