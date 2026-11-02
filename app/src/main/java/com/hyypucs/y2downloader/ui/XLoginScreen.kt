@@ -53,6 +53,11 @@ import kotlinx.coroutines.delay
 
 private const val LOGIN_URL = "https://x.com/login"
 private const val TAG = "XLoginWebView"
+private const val LOGIN_CSS_FIX =
+    "html,body{height:100%!important;min-height:100%!important}" +
+    "[class*=\"group/xds-modal\"]{display:flex!important;flex-direction:column!important;height:100%!important;max-height:100%!important}" +
+    "[class*=\"group/xds-modal\"]>div{display:flex!important;flex-direction:column!important;flex:1 1 auto!important;height:100%!important;max-height:100%!important;min-height:0!important}" +
+    ".jf-vscroller{flex:1 1 auto!important;height:100%!important;max-height:100%!important;min-height:0!important;overflow-y:auto!important;-webkit-overflow-scrolling:touch!important}"
 
 /**
  * X login, in-app: the real x.com login page in a WebView. The
@@ -257,6 +262,7 @@ private fun createLoginWebView(
     onPageFinished: (String) -> Unit,
     onMainError: (String) -> Unit,
 ): WebView {
+    WebView.setWebContentsDebuggingEnabled(true)
     val wv = WebView(ctx)
     wv.applyLoginSettings(ctx)
     wv.webChromeClient = object : WebChromeClient() {
@@ -363,6 +369,10 @@ private fun createLoginWebView(
 
         override fun onPageFinished(view: WebView, url: String) {
             CookieManager.getInstance().flush()
+            val js = "(function(){var s=document.getElementById('y2-css-fix');" +
+                "if(!s){s=document.createElement('style');s.id='y2-css-fix';document.head.appendChild(s);}" +
+                "s.textContent='" + LOGIN_CSS_FIX + "';})();"
+            view.evaluateJavascript(js, null)
             onPageFinished(url)
         }
 
