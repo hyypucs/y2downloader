@@ -185,7 +185,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         telegramPicker = TelegramPickerUi.Loading
         viewModelScope.launch {
             try {
-                val info = TelegramClient.resolveMessage(url)
+                val info = TelegramClient.resolveMessage(url) { partialInfo ->
+                    // Show target message attachments immediately while siblings load
+                    telegramPicker = TelegramPickerUi.Ready(partialInfo)
+                }
                 telegramPicker = TelegramPickerUi.Ready(info)
             } catch (e: TelegramLoginRequiredException) {
                 telegramPicker = TelegramPickerUi.Hidden

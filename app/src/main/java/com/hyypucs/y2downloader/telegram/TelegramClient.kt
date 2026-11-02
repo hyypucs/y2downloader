@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
 import java.io.File
@@ -222,20 +223,34 @@ object TelegramClient {
      * Resolve a t.me message link through TDLib. Throws
      * [TelegramLoginRequiredException] when there is no session.
      */
-    suspend fun resolveMessage(url: String): TelegramMessageInfo {
+    suspend fun resolveMessage(
+        url: String,
+        onPartialInfo: ((TelegramMessageInfo) -> Unit)? = null,
+    ): TelegramMessageInfo {
         if (!isReady) throw TelegramLoginRequiredException()
         val info = call(TdApi.GetMessageLinkInfo(url.trim()))
         val message = info.message
             ?: throw TelegramException("링크에서 메시지를 찾지 못했어요. 삭제됐거나 볼 수 없는 메시지일 수 있습니다")
         val chatTitle = runCatching { call(TdApi.GetChat(info.chatId)).title }
             .getOrNull().orEmpty()
-        // A post with several media (e.g. photo + video) is an album:
-        // each item is its own message sharing one mediaAlbumId, and
-        // the link names just one of them. Gather the whole album so
-        // the picker lists every item, not only the linked one.
+        val (baseCaption, baseAttachments) = attachmentsOf(message)
+        if (baseAttachments.isNotEmpty()) {
+            onPartialInfo?.invoke(
+                TelegramMessageInfo(
+                    chatId = info.chatId,
+                    messageId = message.id,
+                    chatTitle = chatTitle,
+                    caption = baseCaption,
+                    attachments = baseAttachments,
+                )
+            )
+        }
         val attachments = mutableListOf<TelegramAttachment>()
-        var caption = ""
-        for (member in albumMessages(info.chatId, message)) {
+        attachments += baseAttachments
+        var caption = baseCaption
+        val album = albumMessages(info.chatId, message)
+        for (member in album) {
+            if (member.id == message.id) continue
             val (memberCaption, memberAttachments) = attachmentsOf(member)
             if (caption.isEmpty()) caption = memberCaption
             attachments += memberAttachments
@@ -265,7 +280,9 @@ object TelegramClient {
         val albumId = message.mediaAlbumId
         if (albumId == 0L) return listOf(message)
         val history = runCatching {
-            call(TdApi.GetChatHistory(chatId, message.id, -12, 25, false))
+            withTimeout(3_000L) {
+                call(TdApi.GetChatHistory(chatId, message.id, -9, 19, false))
+            }
         }.getOrNull() ?: return listOf(message)
         val siblings = history.messages.orEmpty()
             .filter { it.mediaAlbumId == albumId }
