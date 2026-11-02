@@ -207,27 +207,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The user picked one attachment: create the download task. */
     fun pickTelegramAttachment(info: TelegramMessageInfo, att: TelegramAttachment) {
-        val task = DownloadTask(
-            id = UUID.randomUUID().toString().replace("-", "").take(12),
-            pageUrl = pendingTelegramUrl,
-            // Telegram serves the file as-is; there is no quality axis.
-            quality = "best",
-            title = info.caption.ifEmpty { att.fileName },
-        )
-        DownloadCenter.add(task)
-        DownloadCenter.telegramRefs[task.id] = TelegramDownloadRef(
-            chatId = info.chatId,
-            messageId = info.messageId,
-            fileId = att.fileId,
-            fileName = att.fileName,
-            mimeType = att.mimeType,
-            expectedSize = att.sizeBytes,
-        )
-        DownloadCenter.update(task.id) {
-            it.copy(totalBytes = att.sizeBytes)
+        pickTelegramAttachments(info, listOf(att))
+    }
+
+    /** The user picked several attachments: one download task each. */
+    fun pickTelegramAttachments(
+        info: TelegramMessageInfo,
+        atts: List<TelegramAttachment>,
+    ) {
+        if (atts.isEmpty()) return
+        for (att in atts) {
+            val task = DownloadTask(
+                id = UUID.randomUUID().toString().replace("-", "").take(12),
+                pageUrl = pendingTelegramUrl,
+                // Telegram serves the file as-is; there is no quality axis.
+                quality = "best",
+                title = info.caption.ifEmpty { att.fileName },
+            )
+            DownloadCenter.add(task)
+            DownloadCenter.telegramRefs[task.id] = TelegramDownloadRef(
+                chatId = info.chatId,
+                messageId = info.messageId,
+                fileId = att.fileId,
+                fileName = att.fileName,
+                mimeType = att.mimeType,
+                expectedSize = att.sizeBytes,
+            )
+            DownloadCenter.update(task.id) {
+                it.copy(totalBytes = att.sizeBytes)
+            }
+            startServiceOrFail(task.id)
         }
         telegramPicker = TelegramPickerUi.Hidden
-        startServiceOrFail(task.id)
     }
 
     fun attachWebView(wv: WebView?) {

@@ -229,6 +229,54 @@ object TelegramClient {
             ?: throw TelegramException("링크에서 메시지를 찾지 못했어요. 삭제됐거나 볼 수 없는 메시지일 수 있습니다")
         val chatTitle = runCatching { call(TdApi.GetChat(info.chatId)).title }
             .getOrNull().orEmpty()
+        // A post with several media (e.g. photo + video) is an album:
+        // each item is its own message sharing one mediaAlbumId, and
+        // the link names just one of them. Gather the whole album so
+        // the picker lists every item, not only the linked one.
+        val attachments = mutableListOf<TelegramAttachment>()
+        var caption = ""
+        for (member in albumMessages(info.chatId, message)) {
+            val (memberCaption, memberAttachments) = attachmentsOf(member)
+            if (caption.isEmpty()) caption = memberCaption
+            attachments += memberAttachments
+        }
+        val deduped = attachments.distinctBy { it.fileId }
+        if (deduped.isEmpty()) {
+            throw TelegramException("이 메시지에는 받을 수 있는 동영상이나 파일이 없어요")
+        }
+        return TelegramMessageInfo(
+            chatId = info.chatId,
+            messageId = message.id,
+            chatTitle = chatTitle,
+            caption = caption,
+            attachments = deduped,
+        )
+    }
+
+    /**
+     * All messages of the album [message] belongs to, in post order.
+     * A non-album message resolves to itself. History failures fall
+     * back to the single message rather than failing the resolve.
+     */
+    private suspend fun albumMessages(
+        chatId: Long,
+        message: TdApi.Message,
+    ): List<TdApi.Message> {
+        val albumId = message.mediaAlbumId
+        if (albumId == 0L) return listOf(message)
+        val history = runCatching {
+            call(TdApi.GetChatHistory(chatId, message.id, -12, 25, false))
+        }.getOrNull() ?: return listOf(message)
+        val siblings = history.messages.orEmpty()
+            .filter { it.mediaAlbumId == albumId }
+            .sortedBy { it.id }
+        return siblings.ifEmpty { listOf(message) }
+    }
+
+    /** Caption and downloadable attachments of a single message. */
+    private fun attachmentsOf(
+        message: TdApi.Message,
+    ): Pair<String, List<TelegramAttachment>> {
         val attachments = mutableListOf<TelegramAttachment>()
         var caption = ""
         fun addFile(
@@ -295,16 +343,7 @@ object TelegramClient {
             }
             else -> Unit
         }
-        if (attachments.isEmpty()) {
-            throw TelegramException("이 메시지에는 받을 수 있는 동영상이나 파일이 없어요")
-        }
-        return TelegramMessageInfo(
-            chatId = info.chatId,
-            messageId = message.id,
-            chatTitle = chatTitle,
-            caption = caption,
-            attachments = attachments,
-        )
+        return caption to attachments
     }
 
     // ---------------- file download ----------------
