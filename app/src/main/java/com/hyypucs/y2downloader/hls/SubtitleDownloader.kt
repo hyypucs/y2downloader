@@ -24,6 +24,8 @@ data class Cue(
  */
 object SubtitleDownloader {
 
+    private const val MAX_SEGMENTS = 5000
+
     private fun resolve(base: String, ref: String): String =
         runCatching { URI(base).resolve(ref).toString() }.getOrDefault(ref)
 
@@ -111,6 +113,28 @@ object SubtitleDownloader {
         return 0L
     }
 
+    // Only things that actually look like WebVTT markup: a letter-led
+    // tag (<c…>, <v …>, <b>, </i>…) or a karaoke timestamp tag
+    // (<00:00:01.000>). A blanket <[^>]*> would eat legitimate text
+    // such as "x < 10 and y > 20" or arrows "<- … ->".
+    private val TAG_RE = Regex("""<\/?[a-zA-Z][^>]*>|<\d+:\d{2}(?::\d{2})?\.\d{3}>""")
+
+    /**
+     * SRT has no inline markup: drop WebVTT tags (cue classes, voices,
+     * bold…) and resolve the common HTML entities. Tags are stripped
+     * BEFORE unescaping so an escaped "&lt;c&gt;" survives as text.
+     */
+    private fun cleanCueText(line: String): String =
+        TAG_RE.replace(line, "")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .trim()
+
     /**
      * Parses a WebVTT segment into Cue list, applying X-TIMESTAMP-MAP offset if present.
      */
@@ -135,7 +159,8 @@ object SubtitleDownloader {
                 val textLines = mutableListOf<String>()
                 i++
                 while (i < lines.size && lines[i].trim().isNotEmpty()) {
-                    textLines.add(lines[i].trim())
+                    val cleaned = cleanCueText(lines[i].trim())
+                    if (cleaned.isNotEmpty()) textLines.add(cleaned)
                     i++
                 }
                 cues.add(Cue(start, end, textLines.joinToString("\n")))
@@ -146,19 +171,68 @@ object SubtitleDownloader {
         return cues
     }
 
+    /** Raw X-TIMESTAMP-MAP offset of one segment body (0 if absent). */
+    fun segmentOffsetMs(body: String): Long {
+        for (raw in body.lines()) {
+            val ln = raw.trim()
+            if (ln.startsWith("X-TIMESTAMP-MAP=")) {
+                return parseTimestampMapOffset(ln)
+            }
+        }
+        return 0L
+    }
+
     /**
      * Converts a collection of segment WebVTT bodies into a sorted, synchronized SRT string.
      */
     fun convertSegmentsToSrt(segmentBodies: List<String>): String {
+        // The MPEG-TS clock behind X-TIMESTAMP-MAP starts at a nonzero
+        // base (900000 = 10 s is conventional) while the remuxed mp4
+        // starts at 0 (ffmpeg without -copyts, and the MediaMuxer
+        // fallback rebases to the first sample). Applying raw offsets
+        // would land every cue late by that base, so normalize all
+        // cues against the FIRST segment's raw offset.
+        val baseOffset = segmentBodies.firstOrNull()?.let { segmentOffsetMs(it) } ?: 0L
         val allCues = mutableListOf<Cue>()
         for (body in segmentBodies) {
-            allCues.addAll(parseVttSegment(body))
+            for (cue in parseVttSegment(body)) {
+                allCues.add(
+                    Cue(
+                        maxOf(0L, cue.startMs - baseOffset),
+                        maxOf(0L, cue.endMs - baseOffset),
+                        cue.text,
+                    )
+                )
+            }
         }
         val sortedCues = allCues.sortedBy { it.startMs }
-        val sb = StringBuilder()
-        var index = 1
+        // Segment windows can overlap, and rolling captions repeat the
+        // previous cue with an extended window: widen a repeated cue
+        // to the union of both windows instead of printing it twice
+        // (an exact duplicate is just the degenerate case of that).
+        val deduped = mutableListOf<Cue>()
         for (cue in sortedCues) {
             if (cue.text.isEmpty()) continue
+            val last = deduped.lastOrNull()
+            // Strict overlap only: windows that merely touch
+            // (start == previous end) are back-to-back utterances of
+            // the same text (e.g. two short "네" replies), not a
+            // rolling-caption repeat, and must stay separate.
+            if (last != null && last.text == cue.text &&
+                cue.startMs < last.endMs && last.startMs < cue.endMs
+            ) {
+                deduped[deduped.lastIndex] = Cue(
+                    minOf(last.startMs, cue.startMs),
+                    maxOf(last.endMs, cue.endMs),
+                    last.text,
+                )
+                continue
+            }
+            deduped.add(cue)
+        }
+        val sb = StringBuilder()
+        var index = 1
+        for (cue in deduped) {
             sb.append(index).append("\n")
             sb.append(formatSrtTime(cue.startMs)).append(" --> ").append(formatSrtTime(cue.endMs)).append("\n")
             sb.append(cue.text).append("\n\n")
@@ -177,20 +251,40 @@ object SubtitleDownloader {
     ): Boolean {
         try {
             val playlistText = fetchText(track.url)
-            val lines = playlistText.lines().map { it.trim() }
-            val segmentUrls = mutableListOf<String>()
-            for (ln in lines) {
-                if (ln.isNotEmpty() && !ln.startsWith("#")) {
-                    segmentUrls.add(resolve(track.url, ln))
-                }
-            }
-            if (segmentUrls.isEmpty()) return false
-
             val bodies = mutableListOf<String>()
-            for (segUrl in segmentUrls) {
-                bodies.add(fetchText(segUrl))
+            // Dispatch on the document signature at the head of the
+            // body (a substring search would misread a VTT whose cue
+            // text mentions "#EXTM3U", or an HTML error page whose
+            // comments contain "-->").
+            val head = playlistText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            if (head.startsWith("WEBVTT")) {
+                // The rendition URI points at a WebVTT file itself
+                // (legal HLS) rather than a playlist of segments —
+                // its own lines are cues, not segment URLs.
+                if (!playlistText.contains("-->")) return false
+                bodies.add(playlistText)
+            } else if (head.startsWith("#EXTM3U")) {
+                val segmentUrls = mutableListOf<String>()
+                for (ln in playlistText.lines()) {
+                    val t = ln.trim()
+                    if (t.isNotEmpty() && !t.startsWith("#")) {
+                        segmentUrls.add(resolve(track.url, t))
+                    }
+                }
+                if (segmentUrls.isEmpty()) return false
+                for (segUrl in segmentUrls.take(MAX_SEGMENTS)) {
+                    bodies.add(fetchText(segUrl))
+                }
+            } else {
+                return false
             }
             val srtContent = convertSegmentsToSrt(bodies)
+            if (!srtContent.contains("-->")) {
+                // Nothing parseable (e.g. AES-encrypted segments, which
+                // this path does not decrypt): report failure instead
+                // of saving an empty sidecar that looks like success.
+                return false
+            }
             outFile.writeText(srtContent, Charsets.UTF_8)
             return true
         } catch (e: Exception) {
