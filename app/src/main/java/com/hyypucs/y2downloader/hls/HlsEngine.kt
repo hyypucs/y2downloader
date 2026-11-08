@@ -530,8 +530,8 @@ object HlsEngine {
         val subDir = File(workDir, "subtitles").apply { mkdirs() }
         for ((idx, track) in targetTracks.withIndex()) {
             val safeName = (track.language ?: track.name).replace(Regex("""[^\w\-]"""), "_")
-            val subFile = File(subDir, "sub_${idx}_${safeName}.vtt")
-            SubtitleDownloader.downloadTrack(track, subFile) { url ->
+            val subFile = File(subDir, "sub_${idx}_${safeName}.srt")
+            SubtitleDownloader.downloadTrackAsSrt(track, subFile) { url ->
                 fetchText(url, info)
             }
         }

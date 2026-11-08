@@ -12,9 +12,15 @@ data class SubtitleTrack(
     val url: String,
 )
 
+data class Cue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
 /**
- * Downloads and converts HLS subtitle playlists (WebVTT segments)
- * into a single unified .vtt subtitle file.
+ * Downloads HLS WebVTT subtitle segments, syncs timestamps with
+ * X-TIMESTAMP-MAP, and converts them to SRT sidecar format (.srt).
  */
 object SubtitleDownloader {
 
@@ -56,39 +62,115 @@ object SubtitleDownloader {
     }
 
     /**
-     * Combines multiple WebVTT segment bodies into a single clean WebVTT body.
+     * Parses time string (HH:MM:SS.mmm or MM:SS.mmm) into milliseconds.
      */
-    fun combineVttSegments(segmentBodies: List<String>): String {
-        val sb = java.lang.StringBuilder()
-        sb.append("WEBVTT\n\n")
+    fun parseTimestampMs(timeStr: String): Long {
+        val clean = timeStr.trim().replace(',', '.')
+        val parts = clean.split(':')
+        var hours = 0L
+        val minutes: Long
+        val seconds: Double
+        if (parts.size == 3) {
+            hours = parts[0].toLongOrNull() ?: 0L
+            minutes = parts[1].toLongOrNull() ?: 0L
+            seconds = parts[2].toDoubleOrNull() ?: 0.0
+        } else if (parts.size == 2) {
+            minutes = parts[0].toLongOrNull() ?: 0L
+            seconds = parts[1].toDoubleOrNull() ?: 0.0
+        } else {
+            return 0L
+        }
+        return (hours * 3600_000L) + (minutes * 60_000L) + (seconds * 1000.0).toLong()
+    }
 
-        for (body in segmentBodies) {
-            val lines = body.lines()
-            var skippingHeader = true
-            for (line in lines) {
-                val trimmed = line.trim()
-                if (skippingHeader) {
-                    if (trimmed.startsWith("WEBVTT") ||
-                        trimmed.startsWith("X-TIMESTAMP-MAP") ||
-                        trimmed.isEmpty()
-                    ) {
-                        continue
-                    }
-                    skippingHeader = false
+    /**
+     * Formats milliseconds into SRT time format: HH:mm:ss,SSS
+     */
+    fun formatSrtTime(ms: Long): String {
+        val nonNeg = if (ms < 0) 0L else ms
+        val hours = nonNeg / 3600_000L
+        val minutes = (nonNeg % 3600_000L) / 60_000L
+        val seconds = (nonNeg % 60_000L) / 1000L
+        val millis = nonNeg % 1000L
+        return "%02d:%02d:%02d,%03d".format(hours, minutes, seconds, millis)
+    }
+
+    /**
+     * Extracts MPEGTS and LOCAL timestamps from X-TIMESTAMP-MAP header line.
+     * E.g.: X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000
+     * Returns sync offset in milliseconds: (mpegTs / 90) - localMs
+     */
+    fun parseTimestampMapOffset(line: String): Long {
+        val mpegMatch = Regex("""MPEGTS:(\d+)""").find(line)
+        val localMatch = Regex("""LOCAL:([0-9:.]+)""").find(line)
+        if (mpegMatch != null) {
+            val mpegTs = mpegMatch.groupValues[1].toLongOrNull() ?: 0L
+            val localMs = localMatch?.let { parseTimestampMs(it.groupValues[1]) } ?: 0L
+            return (mpegTs / 90L) - localMs
+        }
+        return 0L
+    }
+
+    /**
+     * Parses a WebVTT segment into Cue list, applying X-TIMESTAMP-MAP offset if present.
+     */
+    fun parseVttSegment(body: String): List<Cue> {
+        val lines = body.lines().map { it.trimEnd() }
+        var offsetMs = 0L
+        val cues = mutableListOf<Cue>()
+
+        val timeRegex = Regex("""^([0-9:.]+)\s+-->\s+([0-9:.]+)(.*)""")
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i].trim()
+            if (line.startsWith("X-TIMESTAMP-MAP=")) {
+                offsetMs = parseTimestampMapOffset(line)
+                i++
+                continue
+            }
+            val match = timeRegex.find(line)
+            if (match != null) {
+                val start = parseTimestampMs(match.groupValues[1]) + offsetMs
+                val end = parseTimestampMs(match.groupValues[2]) + offsetMs
+                val textLines = mutableListOf<String>()
+                i++
+                while (i < lines.size && lines[i].trim().isNotEmpty()) {
+                    textLines.add(lines[i].trim())
+                    i++
                 }
-                sb.append(line).append("\n")
+                cues.add(Cue(start, end, textLines.joinToString("\n")))
+            } else {
+                i++
             }
-            if (!sb.endsWith("\n\n")) {
-                sb.append("\n")
-            }
+        }
+        return cues
+    }
+
+    /**
+     * Converts a collection of segment WebVTT bodies into a sorted, synchronized SRT string.
+     */
+    fun convertSegmentsToSrt(segmentBodies: List<String>): String {
+        val allCues = mutableListOf<Cue>()
+        for (body in segmentBodies) {
+            allCues.addAll(parseVttSegment(body))
+        }
+        val sortedCues = allCues.sortedBy { it.startMs }
+        val sb = StringBuilder()
+        var index = 1
+        for (cue in sortedCues) {
+            if (cue.text.isEmpty()) continue
+            sb.append(index).append("\n")
+            sb.append(formatSrtTime(cue.startMs)).append(" --> ").append(formatSrtTime(cue.endMs)).append("\n")
+            sb.append(cue.text).append("\n\n")
+            index++
         }
         return sb.toString().trimEnd() + "\n"
     }
 
     /**
-     * Downloads all segments for a subtitle track playlist and saves as a single .vtt file.
+     * Downloads all segments for a subtitle track playlist and saves as a synchronized .srt file.
      */
-    suspend fun downloadTrack(
+    suspend fun downloadTrackAsSrt(
         track: SubtitleTrack,
         outFile: File,
         fetchText: suspend (String) -> String,
@@ -108,8 +190,8 @@ object SubtitleDownloader {
             for (segUrl in segmentUrls) {
                 bodies.add(fetchText(segUrl))
             }
-            val combined = combineVttSegments(bodies)
-            outFile.writeText(combined, Charsets.UTF_8)
+            val srtContent = convertSegmentsToSrt(bodies)
+            outFile.writeText(srtContent, Charsets.UTF_8)
             return true
         } catch (e: Exception) {
             android.util.Log.w("SubtitleDownloader", "Failed to download subtitle track: ${track.name}", e)

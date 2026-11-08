@@ -34,7 +34,7 @@ class SubtitleDownloaderTest {
     }
 
     @Test
-    fun testCombineVttSegments() {
+    fun testConvertSegmentsToSrtWithTimestampMap() {
         val seg1 = """
             WEBVTT
             X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000
@@ -45,23 +45,25 @@ class SubtitleDownloaderTest {
 
         val seg2 = """
             WEBVTT
-            X-TIMESTAMP-MAP=MPEGTS:1080000,LOCAL:00:00:02.000
+            X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000
 
             00:00:03.500 --> 00:00:05.000
             두 번째 자막
         """.trimIndent()
 
-        val combined = SubtitleDownloader.combineVttSegments(listOf(seg1, seg2))
+        // MPEGTS: 900000 / 90 = 10000ms = 10s.
+        // Seg1 start: 1000ms + 10000ms = 11000ms -> 00:00:11,000
+        val srt = SubtitleDownloader.convertSegmentsToSrt(listOf(seg1, seg2))
         val expected = """
-            WEBVTT
-
-            00:00:01.000 --> 00:00:03.000
+            1
+            00:00:11,000 --> 00:00:13,000
             첫 번째 자막
 
-            00:00:03.500 --> 00:00:05.000
+            2
+            00:00:13,500 --> 00:00:15,000
             두 번째 자막
         """.trimIndent() + "\n"
 
-        assertEquals(expected, combined)
+        assertEquals(expected, srt)
     }
 }
