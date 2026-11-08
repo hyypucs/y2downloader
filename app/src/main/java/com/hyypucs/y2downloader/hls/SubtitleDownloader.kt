@@ -113,7 +113,11 @@ object SubtitleDownloader {
         return 0L
     }
 
-    private val TAG_RE = Regex("<[^>]*>")
+    // Only things that actually look like WebVTT markup: a letter-led
+    // tag (<c…>, <v …>, <b>, </i>…) or a karaoke timestamp tag
+    // (<00:00:01.000>). A blanket <[^>]*> would eat legitimate text
+    // such as "x < 10 and y > 20" or arrows "<- … ->".
+    private val TAG_RE = Regex("""<\/?[a-zA-Z][^>]*>|<\d+:\d{2}(?::\d{2})?\.\d{3}>""")
 
     /**
      * SRT has no inline markup: drop WebVTT tags (cue classes, voices,
@@ -210,8 +214,12 @@ object SubtitleDownloader {
         for (cue in sortedCues) {
             if (cue.text.isEmpty()) continue
             val last = deduped.lastOrNull()
+            // Strict overlap only: windows that merely touch
+            // (start == previous end) are back-to-back utterances of
+            // the same text (e.g. two short "네" replies), not a
+            // rolling-caption repeat, and must stay separate.
             if (last != null && last.text == cue.text &&
-                cue.startMs <= last.endMs && last.startMs <= cue.endMs
+                cue.startMs < last.endMs && last.startMs < cue.endMs
             ) {
                 deduped[deduped.lastIndex] = Cue(
                     minOf(last.startMs, cue.startMs),
@@ -244,13 +252,18 @@ object SubtitleDownloader {
         try {
             val playlistText = fetchText(track.url)
             val bodies = mutableListOf<String>()
-            if (!playlistText.contains("#EXTM3U")) {
+            // Dispatch on the document signature at the head of the
+            // body (a substring search would misread a VTT whose cue
+            // text mentions "#EXTM3U", or an HTML error page whose
+            // comments contain "-->").
+            val head = playlistText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            if (head.startsWith("WEBVTT")) {
                 // The rendition URI points at a WebVTT file itself
                 // (legal HLS) rather than a playlist of segments —
                 // its own lines are cues, not segment URLs.
                 if (!playlistText.contains("-->")) return false
                 bodies.add(playlistText)
-            } else {
+            } else if (head.startsWith("#EXTM3U")) {
                 val segmentUrls = mutableListOf<String>()
                 for (ln in playlistText.lines()) {
                     val t = ln.trim()
@@ -262,6 +275,8 @@ object SubtitleDownloader {
                 for (segUrl in segmentUrls.take(MAX_SEGMENTS)) {
                     bodies.add(fetchText(segUrl))
                 }
+            } else {
+                return false
             }
             val srtContent = convertSegmentsToSrt(bodies)
             if (!srtContent.contains("-->")) {

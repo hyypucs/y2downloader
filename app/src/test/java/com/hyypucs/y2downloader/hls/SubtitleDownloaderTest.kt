@@ -116,6 +116,25 @@ class SubtitleDownloaderTest {
     }
 
     @Test
+    fun testTouchingSameTextCuesStaySeparate() {
+        // Back-to-back utterances of the same text (windows merely
+        // touching, start == previous end) are NOT a rolling-caption
+        // repeat and must not merge into one cue.
+        val seg = """
+            WEBVTT
+
+            00:00:01.000 --> 00:00:02.000
+            네
+
+            00:00:02.000 --> 00:00:03.000
+            네
+        """.trimIndent()
+
+        val srt = SubtitleDownloader.convertSegmentsToSrt(listOf(seg))
+        assertEquals(2, srt.split("네").size - 1)
+    }
+
+    @Test
     fun testCueTextTagsStrippedAndEntitiesUnescaped() {
         val seg = """
             WEBVTT
