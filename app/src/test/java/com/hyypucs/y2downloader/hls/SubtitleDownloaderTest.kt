@@ -51,19 +51,81 @@ class SubtitleDownloaderTest {
             두 번째 자막
         """.trimIndent()
 
-        // MPEGTS: 900000 / 90 = 10000ms = 10s.
-        // Seg1 start: 1000ms + 10000ms = 11000ms -> 00:00:11,000
+        // MPEGTS: 900000 / 90 = 10000ms = 10s is the TS clock's base,
+        // not a media position: the remuxed mp4 starts at 0, so cues
+        // are normalized against the first segment's raw offset and
+        // land at their LOCAL times.
         val srt = SubtitleDownloader.convertSegmentsToSrt(listOf(seg1, seg2))
         val expected = """
             1
-            00:00:11,000 --> 00:00:13,000
+            00:00:01,000 --> 00:00:03,000
             첫 번째 자막
 
             2
-            00:00:13,500 --> 00:00:15,000
+            00:00:03,500 --> 00:00:05,000
             두 번째 자막
         """.trimIndent() + "\n"
 
         assertEquals(expected, srt)
+    }
+
+    @Test
+    fun testConvertAccumulatingLocal() {
+        // Packager whose LOCAL accumulates across segments (and whose
+        // X-TIMESTAMP-MAP lists LOCAL before MPEGTS): seg2's raw
+        // offset is 1800000/90 - 10000 = 10000ms, same as seg1's, so
+        // after normalization its 11s cue stays at 11s.
+        val seg1 = """
+            WEBVTT
+            X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000
+
+            00:00:01.000 --> 00:00:02.000
+            첫째
+        """.trimIndent()
+        val seg2 = """
+            WEBVTT
+            X-TIMESTAMP-MAP=LOCAL:00:00:10.000,MPEGTS:1800000
+
+            00:00:11.000 --> 00:00:12.000
+            둘째
+        """.trimIndent()
+
+        val srt = SubtitleDownloader.convertSegmentsToSrt(listOf(seg1, seg2))
+        assertTrue(srt.contains("00:00:01,000 --> 00:00:02,000"))
+        assertTrue(srt.contains("00:00:11,000 --> 00:00:12,000"))
+    }
+
+    @Test
+    fun testRollingCueDedupedToUnion() {
+        val seg1 = """
+            WEBVTT
+
+            00:00:04.000 --> 00:00:06.000
+            같은 말
+        """.trimIndent()
+        val seg2 = """
+            WEBVTT
+
+            00:00:04.000 --> 00:00:08.500
+            같은 말
+        """.trimIndent()
+
+        val srt = SubtitleDownloader.convertSegmentsToSrt(listOf(seg1, seg2, seg1))
+        assertEquals(1, srt.split("같은 말").size - 1)
+        assertTrue(srt.contains("00:00:04,000 --> 00:00:08,500"))
+    }
+
+    @Test
+    fun testCueTextTagsStrippedAndEntitiesUnescaped() {
+        val seg = """
+            WEBVTT
+
+            00:00:01.000 --> 00:00:02.000
+            <c.color>안녕</c> &amp; <v 철수>반가워</v>
+        """.trimIndent()
+
+        val srt = SubtitleDownloader.convertSegmentsToSrt(listOf(seg))
+        assertTrue(srt.contains("안녕 & 반가워"))
+        assertTrue(!srt.contains("<c>") && !srt.contains("&amp;"))
     }
 }
