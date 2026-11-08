@@ -28,6 +28,7 @@ data class Variant(
     val height: Int,
     val url: String,
     val audioGroup: String?,
+    val subtitleGroup: String? = null,
 )
 
 data class RawKey(val uri: String?, val ivHex: String?)
@@ -91,9 +92,10 @@ object HlsEngine {
                 val height = attr(ln, "RESOLUTION")
                     ?.substringAfter('x')?.toIntOrNull() ?: 0
                 val audio = attr(ln, "AUDIO")
+                val subtitles = attr(ln, "SUBTITLES")
                 val urlLine = lines.drop(i + 1).firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
                 if (urlLine != null) {
-                    variants.add(Variant(bw, height, resolve(base, urlLine), audio))
+                    variants.add(Variant(bw, height, resolve(base, urlLine), audio, subtitles))
                 }
             }
         }
@@ -276,10 +278,12 @@ object HlsEngine {
         var videoUrl = info.streamUrl
         var audioUrl: String? = null
         var videoBandwidth = 0L
+        var chosenVariant: Variant? = null
         if (topText.contains("#EXT-X-STREAM-INF")) {
             val (variants, audioGroups) = parseMaster(topText, info.streamUrl)
             if (variants.isEmpty()) throw HlsException("재생목록에서 화질 정보를 찾지 못했습니다")
             val chosen = selectVariant(variants, quality)
+            chosenVariant = chosen
             videoUrl = chosen.url
             videoBandwidth = chosen.bandwidth
             audioUrl = chosen.audioGroup?.let { audioGroups[it] }
@@ -457,6 +461,10 @@ object HlsEngine {
 
         val outMp4 = File(workDir, "output.mp4")
         onRemuxMethod(remux(videoTs, audioTs, outMp4, ffmpegPath, isCanceled))
+
+        // Download subtitles if present in master playlist
+        downloadSubtitlesIfPresent(topText, info, chosenVariant, workDir)
+
         outMp4
     }
 
@@ -502,6 +510,30 @@ object HlsEngine {
                 )
             }
             return REMUX_FALLBACK
+        }
+    }
+
+    private suspend fun downloadSubtitlesIfPresent(
+        topText: String,
+        info: StreamInfo,
+        chosenVariant: Variant?,
+        workDir: File,
+    ) {
+        val allTracks = SubtitleDownloader.parseSubtitles(topText, info.streamUrl)
+        if (allTracks.isEmpty()) return
+        val targetTracks = if (chosenVariant?.subtitleGroup != null) {
+            val matching = allTracks.filter { it.groupId == chosenVariant.subtitleGroup }
+            if (matching.isNotEmpty()) matching else allTracks
+        } else {
+            allTracks
+        }
+        val subDir = File(workDir, "subtitles").apply { mkdirs() }
+        for ((idx, track) in targetTracks.withIndex()) {
+            val safeName = (track.language ?: track.name).replace(Regex("""[^\w\-]"""), "_")
+            val subFile = File(subDir, "sub_${idx}_${safeName}.vtt")
+            SubtitleDownloader.downloadTrack(track, subFile) { url ->
+                fetchText(url, info)
+            }
         }
     }
 }

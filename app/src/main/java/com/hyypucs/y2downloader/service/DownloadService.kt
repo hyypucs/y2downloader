@@ -199,6 +199,15 @@ class DownloadService : Service() {
                 }
                 return
             }
+
+            // Export subtitles if downloaded
+            val subDir = File(workDir, "subtitles")
+            if (subDir.exists() && subDir.isDirectory) {
+                subDir.listFiles()?.filter { it.isFile && it.extension == "vtt" }?.forEach { subFile ->
+                    val subDisplayName = "$base.${subFile.name.substringAfter('_').substringAfter('_')}"
+                    StorageHelper.exportToDownloads(this, subFile, subDisplayName, "text/vtt")
+                }
+            }
             DownloadCenter.update(id) {
                 it.copy(
                     phase = TaskPhase.COMPLETED,

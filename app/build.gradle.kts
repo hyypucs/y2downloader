@@ -107,5 +107,6 @@ dependencies {
     // androidx.annotation; it also arrives transitively, but the
     // vendored sources name it directly, so declare it directly.
     implementation("androidx.annotation:annotation:1.8.0")
+    testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
