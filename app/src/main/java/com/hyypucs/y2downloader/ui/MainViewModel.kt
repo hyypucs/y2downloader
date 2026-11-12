@@ -1,7 +1,6 @@
 package com.hyypucs.y2downloader.ui
 
 import android.app.Application
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.net.Uri
 import android.webkit.WebView
