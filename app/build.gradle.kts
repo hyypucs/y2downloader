@@ -28,6 +28,11 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+
+        // jniLibs ships arm64-v8a only (libtdjni, libffmpeg_exec):
+        // pin the ABI so other-ABI devices are filtered out at install
+        // instead of crashing on System.loadLibrary.
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     signingConfigs {
@@ -108,5 +113,7 @@ dependencies {
     // vendored sources name it directly, so declare it directly.
     implementation("androidx.annotation:annotation:1.8.0")
     testImplementation("junit:junit:4.13.2")
+    // org.json for JVM unit tests (android.jar only stubs it).
+    testImplementation("org.json:json:20241224")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

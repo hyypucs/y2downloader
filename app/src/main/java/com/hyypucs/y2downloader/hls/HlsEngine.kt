@@ -205,7 +205,7 @@ object HlsEngine {
     private suspend fun fetchSegmentToFile(url: String, info: StreamInfo, part: File) {
         if (info.via == "session" && CronetHttp.available()) {
             try {
-                part.writeBytes(CronetHttp.get(url, CronetHttp.headers(info)))
+                CronetHttp.getToFile(url, CronetHttp.headers(info), part)
                 return
             } catch (e: CronetHttp.HttpStatusException) {
                 throw HlsException("HTTP ${e.status}")
@@ -306,6 +306,20 @@ object HlsEngine {
             ),
         )
 
+        // Storage guard on the real need, not a fixed floor: segments,
+        // the concatenated .ts files and output.mp4 coexist, so peak
+        // usage is ~3x the estimated final size, plus headroom.
+        val estimatedTotal = estimator.currentEstimate()
+        if (estimatedTotal > 0) {
+            val free = android.os.StatFs(workDir.absolutePath).availableBytes
+            val needed = estimatedTotal * 3 + 256L * 1024 * 1024
+            if (free < needed) {
+                throw HlsException(
+                    "저장 공간이 부족합니다 (약 %.1fGB 필요)".format(needed / 1e9),
+                )
+            }
+        }
+
         // Resolve every referenced key once.
         val keyCache = mutableMapOf<String, ByteArray>()
         for (media in listOfNotNull(videoMedia, audioMedia)) {
@@ -378,7 +392,16 @@ object HlsEngine {
             val uri = media.initSegment ?: return null
             val f = File(workDir, name)
             if (f.exists() && f.length() > 0) return f
-            f.writeBytes(fetchBytes(uri, info))
+            val tmp = File(f.path + ".tmp")
+            try {
+                tmp.writeBytes(fetchBytes(uri, info))
+                if (!tmp.renameTo(f)) {
+                    tmp.copyTo(f, overwrite = true)
+                    tmp.delete()
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
             return f
         }
         val videoInit = fetchInit(videoMedia, "vinit.bin")
@@ -409,15 +432,29 @@ object HlsEngine {
                                         throw e
                                     }
                                     part.delete()
-                                    part.writeBytes(
-                                        CronetHttp.get(job.url, CronetHttp.headers(info)),
-                                    )
+                                    CronetHttp.getToFile(job.url, CronetHttp.headers(info), part)
                                 }
                                 var data = part.readBytes()
                                 if (job.keyBytes != null && job.iv != null) {
                                     data = decrypt(data, job.keyBytes, job.iv)
                                 }
-                                job.outFile.outputStream().use { it.write(data) }
+                                // Atomic final write: a crash mid-write
+                                // must not leave a truncated segment that
+                                // the resume check above (exists && size>0)
+                                // would treat as complete, silently
+                                // corrupting the remuxed mp4.
+                                val tmp = File(job.outFile.path + ".tmp")
+                                try {
+                                    tmp.outputStream().use { it.write(data) }
+                                    if (!tmp.renameTo(job.outFile)) {
+                                        job.outFile.outputStream().use { os ->
+                                            tmp.inputStream().use { it.copyTo(os) }
+                                        }
+                                        tmp.delete()
+                                    }
+                                } finally {
+                                    if (tmp.exists()) tmp.delete()
+                                }
                                 part.delete()
                                 lastError = null
                                 break
@@ -429,8 +466,11 @@ object HlsEngine {
                             }
                         }
                         if (lastError != null) {
+                            val streamLabel = if (job.stream == 0) "영상" else "음성"
+                            val streamTotal =
+                                if (job.stream == 0) videoJobs.size else audioJobs.size
                             throw HlsException(
-                                "세그먼트 ${job.index + 1}/${totalCount} 다운로드 실패: " +
+                                "세그먼트 $streamLabel ${job.index + 1}/$streamTotal 다운로드 실패: " +
                                     (lastError.message ?: "네트워크 오류"),
                             )
                         }
@@ -529,7 +569,11 @@ object HlsEngine {
         }
         val subDir = File(workDir, "subtitles").apply { mkdirs() }
         for ((idx, track) in targetTracks.withIndex()) {
-            val safeName = (track.language ?: track.name).replace(Regex("""[^\w\-]"""), "_")
+            // \w is ASCII-only and mangled non-ASCII track names
+            // (e.g. "한국어" -> "___"); keep unicode letters/digits.
+            val safeName = (track.language ?: track.name)
+                .replace(Regex("""[^\p{L}\p{N}\-_]"""), "_")
+                .ifEmpty { "track" }
             val subFile = File(subDir, "sub_${idx}_${safeName}.srt")
             SubtitleDownloader.downloadTrackAsSrt(track, subFile) { url ->
                 fetchText(url, info)

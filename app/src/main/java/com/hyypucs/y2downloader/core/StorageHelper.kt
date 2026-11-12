@@ -60,6 +60,29 @@ object StorageHelper {
         }
     }
 
+    /**
+     * Delete per-task work dirs that no live task owns and that are
+     * older than [olderThanMs]. DownloadCenter is in-memory, so after
+     * an app restart every leftover dir is orphaned; in-session, dirs
+     * of live tasks are protected by [activeIds], and a FAILED task's
+     * dir survives this window so resume keeps working.
+     */
+    fun cleanupStaleWorkDirs(
+        context: Context,
+        activeIds: Set<String>,
+        olderThanMs: Long = 24 * 3600 * 1000L,
+    ) {
+        val base = context.getExternalFilesDir("tasks") ?: return
+        val now = System.currentTimeMillis()
+        base.listFiles()?.forEach { dir ->
+            if (dir.isDirectory && dir.name !in activeIds &&
+                now - dir.lastModified() > olderThanMs
+            ) {
+                runCatching { dir.deleteRecursively() }
+            }
+        }
+    }
+
     /** Per-task scratch directory (segments live here until remux). */
     fun workDir(context: Context, taskId: String): File {
         val base = context.getExternalFilesDir("tasks") ?: File(context.cacheDir, "tasks")

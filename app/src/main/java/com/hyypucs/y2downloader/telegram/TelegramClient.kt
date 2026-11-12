@@ -141,12 +141,23 @@ object TelegramClient {
             _authState.value = AuthState.NotConfigured
             return
         }
+        // libtdjni ships for arm64-v8a only; on any other ABI
+        // Client.create throws UnsatisfiedLinkError. Degrade to
+        // "feature unavailable" instead of crashing app startup.
+        val created = runCatching {
+            Client.create(
+                { obj -> onUpdate(obj) },
+                { e -> _authNotice.value = "텔레그램 오류: ${e.message ?: "알 수 없음"}" },
+                null,
+            )
+        }.getOrNull()
+        if (created == null) {
+            _authState.value = AuthState.NotConfigured
+            _authNotice.value = "이 기기에서는 텔레그램 기능을 사용할 수 없습니다"
+            return
+        }
         _authState.value = AuthState.Starting
-        client = Client.create(
-            { obj -> onUpdate(obj) },
-            { e -> _authNotice.value = "텔레그램 오류: ${e.message ?: "알 수 없음"}" },
-            null,
-        )
+        client = created
     }
 
     /**
