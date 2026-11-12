@@ -176,6 +176,7 @@ fun TelegramScreen(
                                 Toast.makeText(context, "링크를 복사했어요", Toast.LENGTH_SHORT).show()
                             }
                         }) { Text("링크 복사") }
+                        RestartAuthButton(vm)
                     }
                     is TelegramClient.AuthState.WaitRegistration -> {
                         Text(
@@ -187,6 +188,7 @@ fun TelegramScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        RestartAuthButton(vm)
                     }
                     is TelegramClient.AuthState.Ready -> {
                         Text(
@@ -339,6 +341,14 @@ private fun PhoneStep(vm: MainViewModel) {
 }
 
 @Composable
+private fun RestartAuthButton(vm: MainViewModel) {
+    TextButton(
+        onClick = { vm.restartTelegramAuth() },
+        enabled = !vm.tgBusy,
+    ) { Text("전화번호 다시 입력") }
+}
+
+@Composable
 private fun CodeStep(vm: MainViewModel, phoneNumber: String) {
     var code by rememberSaveable { mutableStateOf("") }
     Text("인증코드 입력", style = MaterialTheme.typography.titleMedium)
@@ -368,6 +378,8 @@ private fun CodeStep(vm: MainViewModel, phoneNumber: String) {
         modifier = Modifier.fillMaxWidth().height(52.dp),
         enabled = code.isNotBlank() && !vm.tgBusy,
     ) { Text(if (vm.tgBusy) "확인 중…" else "확인") }
+    Spacer(Modifier.height(8.dp))
+    RestartAuthButton(vm)
 }
 
 @Composable
@@ -415,4 +427,6 @@ private fun PasswordStep(vm: MainViewModel, hint: String) {
         modifier = Modifier.fillMaxWidth().height(52.dp),
         enabled = password.isNotEmpty() && !vm.tgBusy,
     ) { Text(if (vm.tgBusy) "확인 중…" else "확인") }
+    Spacer(Modifier.height(8.dp))
+    RestartAuthButton(vm)
 }

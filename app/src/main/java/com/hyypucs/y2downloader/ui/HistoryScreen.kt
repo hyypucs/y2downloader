@@ -279,32 +279,17 @@ private fun HistoryCard(
         )
     }
     if (showDeleteDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
-            title = { Text("삭제") },
-            text = {
-                Text(
-                    "기록만 지울까요, 다운로드한 파일도 함께 지울까요?\n" +
-                        "파일: ${entry.outputName}",
-                )
+        DeleteFileChoiceDialog(
+            fileName = entry.outputName,
+            onKeepFile = {
+                showDeleteDialog = false
+                vm.deleteHistory(entry, deleteFile = false)
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    showDeleteDialog = false
-                    vm.deleteHistory(entry, deleteFile = true)
-                }) {
-                    Text("파일도 함께 삭제", color = MaterialTheme.colorScheme.error)
-                }
+            onDeleteFile = {
+                showDeleteDialog = false
+                vm.deleteHistory(entry, deleteFile = true)
             },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        showDeleteDialog = false
-                        vm.deleteHistory(entry, deleteFile = false)
-                    }) { Text("기록만 삭제") }
-                    TextButton(onClick = { showDeleteDialog = false }) { Text("취소") }
-                }
-            },
+            onDismiss = { showDeleteDialog = false },
         )
     }
 }

@@ -170,6 +170,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         TelegramClient.logout()
     }
 
+    /** Restart the auth flow from the phone-number step (e.g. a
+     * mistyped number): clears any stale error and closes the
+     * client so a fresh one re-enters WaitPhoneNumber. */
+    fun restartTelegramAuth() {
+        tgError = null
+        TelegramClient.restartAuth()
+    }
+
     private fun tgAction(block: suspend () -> Unit) {
         if (tgBusy) return
         tgBusy = true

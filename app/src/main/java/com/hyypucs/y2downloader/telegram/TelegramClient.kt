@@ -181,6 +181,25 @@ object TelegramClient {
         _authNotice.value = null
     }
 
+    /**
+     * Restart the auth flow from the phone-number step (e.g. the
+     * user mistyped the number). Same close-and-recreate pattern as
+     * saveApiKeysAndRestart, but the keys are untouched: the new
+     * client re-enters WaitPhoneNumber instead of landing on
+     * LoggedOut.
+     */
+    fun restartAuth() {
+        _authNotice.value = null
+        val current = client
+        if (current == null) {
+            ensureClient()
+        } else {
+            _authState.value = AuthState.Starting
+            recreateAfterClose = true
+            runCatching { current.send(TdApi.Close(), null, null) }
+        }
+    }
+
     // ---------------- authorization steps ----------------
 
     suspend fun submitPhoneNumber(phone: String) {
