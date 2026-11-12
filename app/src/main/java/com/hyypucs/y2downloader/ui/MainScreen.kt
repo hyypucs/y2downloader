@@ -6,7 +6,9 @@ import android.content.Intent
 import android.net.Uri
 import android.webkit.WebView
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -34,7 +36,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -57,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,11 +67,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -153,17 +159,56 @@ fun MainScreen(vm: MainViewModel) {
             )
         },
     ) { padding ->
-        Column(
+        // Compact layout: on short viewports (landscape, small
+        // phones, open keyboard) the fixed header + WebView panel
+        // used to squeeze the task list to ~0dp. The panel and the
+        // input card shrink, but the WebView itself stays composed
+        // (it must never leave composition while extracting).
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Spacer(Modifier.height(0.dp))
-            InputCard(vm, context)
+            val compact = maxHeight < 640.dp
+            var inputExpanded by rememberSaveable { mutableStateOf(false) }
+            var inputEngaged by remember { mutableStateOf(false) }
+            LaunchedEffect(extracting == null) {
+                if (extracting == null) inputExpanded = false
+            }
+            // Collapse only when the user is not interacting with
+            // the input: while the URL field has focus (or the
+            // quality dropdown is open) the card must stay put, or
+            // opening the keyboard would yank the field away.
+            val inputCollapsed = compact && extracting != null &&
+                !inputExpanded && !inputEngaged && vm.urlInput.isBlank()
+            val webViewHeight = if (compact) {
+                (maxHeight * 0.34f).coerceIn(140.dp, 200.dp)
+            } else {
+                260.dp
+            }
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 16.dp),
+            ) {
+            Box(modifier = Modifier.animateContentSize()) {
+                if (inputCollapsed) {
+                    CollapsedInputBar(onExpand = { inputExpanded = true })
+                } else {
+                    InputCard(
+                        vm = vm,
+                        context = context,
+                        onInputEngagedChanged = { inputEngaged = it },
+                        onCollapse = if (compact && extracting != null) {
+                            { inputExpanded = false }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
             if (extracting != null) {
-                ExtractionPanel(vm, extracting)
+                ExtractionPanel(vm, extracting, webViewHeight, compact)
             }
             if (tasks.isEmpty()) {
                 EmptyState(
@@ -181,6 +226,7 @@ fun MainScreen(vm: MainViewModel) {
                     items(tasks, key = { it.id }) { task -> TaskCard(vm, task, context) }
                     item { Spacer(Modifier.height(8.dp)) }
                 }
+            }
             }
         }
     }
@@ -215,18 +261,68 @@ fun MainScreen(vm: MainViewModel) {
     }
 }
 
+/**
+ * One-line bar that replaces the input card while an extraction is
+ * running on a short viewport. Tapping anywhere re-opens the card.
+ */
+@Composable
+private fun CollapsedInputBar(onExpand: () -> Unit) {
+    Card(
+        onClick = onExpand,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("새 다운로드 주소 입력", style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = onExpand) { Text("입력창 열기") }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun InputCard(vm: MainViewModel, context: Context) {
+private fun InputCard(
+    vm: MainViewModel,
+    context: Context,
+    onInputEngagedChanged: (Boolean) -> Unit = {},
+    onCollapse: (() -> Unit)? = null,
+) {
+    // Focus + quality-dropdown state together decide whether the
+    // user is still working in this card (see the collapse rule in
+    // MainScreen): opening the dropdown steals URL-field focus, so
+    // focus alone would let the card collapse mid-interaction.
+    var urlFocused by remember { mutableStateOf(false) }
+    var qualityExpanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(urlFocused, qualityExpanded) {
+        onInputEngagedChanged(urlFocused || qualityExpanded)
+    }
     Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (onCollapse != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("새 다운로드", style = MaterialTheme.typography.titleSmall)
+                    TextButton(onClick = onCollapse) { Text("접기") }
+                }
+            }
             OutlinedTextField(
                 value = vm.urlInput,
                 onValueChange = { vm.urlInput = it; vm.inputError = null },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { urlFocused = it.hasFocus },
                 label = { Text("동영상 페이지 주소") },
                 placeholder = { Text("https://…") },
                 isError = vm.inputError != null,
@@ -264,7 +360,6 @@ private fun InputCard(vm: MainViewModel, context: Context) {
             }
             // Quality is a select box: a chip row overflows on
             // narrow phones, a dropdown never does.
-            var qualityExpanded by rememberSaveable { mutableStateOf(false) }
             ExposedDropdownMenuBox(
                 expanded = qualityExpanded,
                 onExpandedChange = { qualityExpanded = it },
@@ -314,17 +409,27 @@ private fun InputCard(vm: MainViewModel, context: Context) {
 }
 
 @Composable
-private fun ExtractionPanel(vm: MainViewModel, task: DownloadTask) {
+private fun ExtractionPanel(
+    vm: MainViewModel,
+    task: DownloadTask,
+    webViewHeight: Dp,
+    compact: Boolean,
+) {
+    // The AndroidView below is a single unconditional node: it must
+    // never sit inside an if/else branch, or a compact toggle would
+    // destroy the WebView (onRelease) and abort the extraction.
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer,
         ),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(if (compact) 12.dp else 16.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -342,7 +447,7 @@ private fun ExtractionPanel(vm: MainViewModel, task: DownloadTask) {
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(260.dp),
+                    .height(webViewHeight),
                 onRelease = { wv ->
                     vm.onWebViewGone()
                     wv.destroy()
@@ -548,33 +653,81 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
         }
     }
     if (showDeleteDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
-            title = { Text("삭제") },
-            text = {
-                Text(
-                    "기록만 지울까요, 다운로드한 파일도 함께 지울까요?\n" +
-                        "파일: ${task.outputName}",
-                )
+        DeleteFileChoiceDialog(
+            fileName = task.outputName,
+            onKeepFile = {
+                showDeleteDialog = false
+                vm.deleteTask(task.id)
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    showDeleteDialog = false
-                    vm.deleteTask(task.id, deleteFile = true)
-                }) {
-                    Text("파일도 함께 삭제", color = MaterialTheme.colorScheme.error)
-                }
+            onDeleteFile = {
+                showDeleteDialog = false
+                vm.deleteTask(task.id, deleteFile = true)
             },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        showDeleteDialog = false
-                        vm.deleteTask(task.id)
-                    }) { Text("기록만 삭제") }
-                    TextButton(onClick = { showDeleteDialog = false }) { Text("취소") }
-                }
-            },
+            onDismiss = { showDeleteDialog = false },
         )
+    }
+}
+
+/**
+ * Shared delete dialog (main task list + history screen): the two
+ * choices are a vertical list, and Cancel sits apart at the
+ * bottom-right so a tap aimed at closing the dialog can never land
+ * on the destructive action. Built on BasicAlertDialog because the
+ * standard AlertDialog forces its confirm/dismiss slots into a
+ * single bottom row.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DeleteFileChoiceDialog(
+    fileName: String,
+    onKeepFile: () -> Unit,
+    onDeleteFile: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    BasicAlertDialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            tonalElevation = 6.dp,
+        ) {
+            Column(modifier = Modifier.padding(24.dp)) {
+                Text("삭제", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "어떻게 삭제할까요?\n파일: $fileName",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(12.dp))
+                TextButton(
+                    onClick = onKeepFile,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "파일은 유지하고 삭제",
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = TextAlign.Start,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                TextButton(
+                    onClick = onDeleteFile,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "파일까지 모두 삭제",
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = TextAlign.Start,
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("취소") }
+                }
+            }
+        }
     }
 }
 
