@@ -38,6 +38,13 @@ object HistoryStore {
     private const val DB_VERSION = 3
     private const val TABLE = "history"
 
+    /**
+     * Retention cap: only the newest [MAX_ENTRIES] records are kept.
+     * Without a cap the table — and the in-memory copy [refreshLocked]
+     * loads in full — grows with every download, forever.
+     */
+    private const val MAX_ENTRIES = 5000
+
     /** HistoryEntry.source values. */
     const val SOURCE_WEB = "web"
     const val SOURCE_X = "x"
@@ -92,6 +99,9 @@ object HistoryStore {
         synchronized(this) {
             if (helper != null) return
             helper = Helper(context)
+            // Trim installs that already grew past the cap, even
+            // before the next download lands.
+            helper?.writableDatabase?.let { pruneLocked(it) }
             refreshLocked()
         }
     }
@@ -111,9 +121,24 @@ object HistoryStore {
             put("remux_method", entry.remuxMethod)
             put("source", entry.source)
         }
-        // output_uri conflict → the existing record wins.
-        db.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        // output_uri conflict → the existing record wins; nothing
+        // changed, so pruning and reloading would be wasted work.
+        val inserted = db.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        if (inserted == -1L) return
+        pruneLocked(db)
         refreshLocked()
+    }
+
+    /**
+     * Delete every record older than the newest [MAX_ENTRIES], using
+     * the same ordering the history screen shows (newest completion
+     * first). Callers hold this object's lock.
+     */
+    private fun pruneLocked(db: SQLiteDatabase) {
+        db.execSQL(
+            "DELETE FROM $TABLE WHERE rowid NOT IN " +
+                "(SELECT rowid FROM $TABLE ORDER BY completed_at DESC, rowid DESC LIMIT $MAX_ENTRIES)",
+        )
     }
 
     @Synchronized
@@ -144,6 +169,7 @@ object HistoryStore {
             ),
             null, null, null, null,
             "completed_at DESC, rowid DESC",
+            MAX_ENTRIES.toString(),
         ).use { c ->
             while (c.moveToNext()) {
                 list += HistoryEntry(
