@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +35,8 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -63,6 +67,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -102,7 +108,7 @@ fun MainScreen(vm: MainViewModel) {
                             Icon(
                                 Icons.Filled.Download,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = MaterialTheme.colorScheme.onPrimary,
                                 modifier = Modifier.padding(7.dp),
                             )
                         }
@@ -111,27 +117,34 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = { vm.openTelegram() }) {
-                        Icon(
-                            Icons.Filled.Send,
-                            contentDescription = if (tgReady) "텔레그램 로그인됨" else "텔레그램",
-                            tint = if (tgReady) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
+                    // Login state gets a dot badge as well as the tint:
+                    // colour alone is easy to miss (and invisible to
+                    // colour-blind users).
+                    BadgedBox(badge = { if (tgReady) Badge() }) {
+                        IconButton(onClick = { vm.openTelegram() }) {
+                            Icon(
+                                Icons.Filled.Send,
+                                contentDescription = if (tgReady) "텔레그램 로그인됨" else "텔레그램",
+                                tint = if (tgReady) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
                     }
-                    IconButton(onClick = { vm.openXLogin() }) {
-                        Icon(
-                            Icons.Filled.AccountCircle,
-                            contentDescription = if (vm.xLoggedIn) "X 로그인됨" else "X 로그인",
-                            tint = if (vm.xLoggedIn) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
+                    BadgedBox(badge = { if (vm.xLoggedIn) Badge() }) {
+                        IconButton(onClick = { vm.openXLogin() }) {
+                            Icon(
+                                Icons.Filled.AccountCircle,
+                                contentDescription = if (vm.xLoggedIn) "X 로그인됨" else "X 로그인",
+                                tint = if (vm.xLoggedIn) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
                     }
                     IconButton(onClick = { showHistory = true }) {
                         Icon(Icons.Filled.History, contentDescription = "다운로드 히스토리")
@@ -153,36 +166,12 @@ fun MainScreen(vm: MainViewModel) {
                 ExtractionPanel(vm, extracting)
             }
             if (tasks.isEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 48.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(76.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.Download,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(20.dp),
-                        )
-                    }
-                    Text(
-                        "동영상 페이지 주소를 넣으면 mp4로 받아드려요",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        "브라우저에서 공유 → Y2 Downloader로 보내도 됩니다",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                EmptyState(
+                    icon = Icons.Filled.Download,
+                    title = "동영상 페이지 주소를 넣으면 mp4로 받아드려요",
+                    subtitle = "브라우저에서 공유 → Y2 Downloader로 보내도 됩니다",
+                    modifier = Modifier.padding(top = 48.dp),
+                )
             } else {
                 Text("작업 목록", style = MaterialTheme.typography.titleSmall)
                 LazyColumn(
@@ -244,7 +233,7 @@ private fun InputCard(vm: MainViewModel, context: Context) {
                 supportingText = vm.inputError?.let { { Text(it) } },
                 trailingIcon = {
                     if (vm.urlInput.isNotEmpty()) {
-                        IconButton(onClick = { vm.urlInput = "" }) {
+                        IconButton(onClick = { vm.urlInput = ""; vm.inputError = null }) {
                             Icon(Icons.Filled.Close, contentDescription = "지우기")
                         }
                     } else {
@@ -257,7 +246,14 @@ private fun InputCard(vm: MainViewModel, context: Context) {
                         }
                     }
                 },
-                maxLines = 3,
+                // singleLine: multi-line fields swallow the IME
+                // action on several OEM keyboards (Enter becomes a
+                // newline), and a URL never needs a second line.
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(
+                    onGo = { if (vm.urlInput.isNotBlank()) vm.createTask() },
+                ),
             )
             if (vm.suggestedUrl != null && vm.urlInput.isBlank()) {
                 TextButton(onClick = { vm.useSuggestion() }) {
@@ -429,17 +425,26 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
                 Text(task.detail, style = MaterialTheme.typography.bodySmall)
             }
             if (task.phase == TaskPhase.DOWNLOADING || task.phase == TaskPhase.CONVERTING) {
-                LinearProgressIndicator(
-                    progress = { task.progress.toFloat().coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                // No meaningful ratio exists while converting or
+                // while the total size is still unknown: a determinate
+                // bar pinned near 0% reads as "stuck", so those phases
+                // get the indeterminate bar and no % in the text.
+                val unknownTotal = task.phase == TaskPhase.CONVERTING || task.totalBytes <= 0L
+                if (unknownTotal) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(
+                        progress = { task.progress.toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 Text(
                     if (task.phase == TaskPhase.CONVERTING) {
                         "mp4로 변환 중…"
                     } else if (task.totalBytes > 0) {
                         "${(task.progress * 100).toInt()}% · ${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)} · ${formatSpeed(task.speedBps)}"
                     } else {
-                        "${(task.progress * 100).toInt()}% · ${formatBytes(task.downloadedBytes)} · ${formatSpeed(task.speedBps)}"
+                        "${formatBytes(task.downloadedBytes)} 받는 중 · ${formatSpeed(task.speedBps)}"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -569,6 +574,48 @@ private fun TaskCard(vm: MainViewModel, task: DownloadTask, context: Context) {
                     TextButton(onClick = { showDeleteDialog = false }) { Text("취소") }
                 }
             },
+        )
+    }
+}
+
+/**
+ * Shared empty-state block (round icon + two lines of guidance),
+ * used by the main list and the history screen so both read the
+ * same way.
+ */
+@Composable
+fun EmptyState(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.size(76.dp),
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(20.dp),
+            )
+        }
+        Text(
+            title,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }

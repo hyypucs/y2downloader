@@ -156,7 +156,8 @@ fun XLoginScreen(vm: MainViewModel, onBack: () -> Unit) {
             } else {
                 Text(
                     "X 계정으로 로그인해 주세요. 로그인은 X 페이지 안에서만 일어나고, " +
-                        "비밀번호는 앱이 보지도 저장하지도 않습니다.",
+                        "비밀번호는 앱이 보지도 저장하지도 않습니다. " +
+                        "로그인을 마치면 자동으로 완료 화면으로 넘어갑니다.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -173,7 +174,7 @@ fun XLoginScreen(vm: MainViewModel, onBack: () -> Unit) {
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            "페이지를 불러오지 못했어요: $loadError",
+                            loadError ?: "",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
@@ -389,7 +390,7 @@ private fun createLoginWebView(
         ) {
             Log.w(TAG, "error ${error.errorCode} ${error.description} @ ${request.url}")
             if (request.isForMainFrame) {
-                onMainError("${error.description} (${error.errorCode})")
+                onMainError("페이지를 불러오지 못했어요. 네트워크 연결을 확인한 뒤 다시 시도해 주세요.")
             }
         }
 
@@ -400,7 +401,7 @@ private fun createLoginWebView(
         ) {
             Log.w(TAG, "http ${errorResponse.statusCode} @ ${request.url}")
             if (request.isForMainFrame) {
-                onMainError("HTTP ${errorResponse.statusCode}")
+                onMainError("서버 응답 오류로 페이지를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.")
             }
         }
 
@@ -411,7 +412,7 @@ private fun createLoginWebView(
         ) {
             Log.w(TAG, "ssl error $error @ ${error.url}")
             handler.cancel()
-            onMainError("보안 인증서 오류로 중단했어요")
+            onMainError("보안 인증서 오류로 중단했어요. 기기 시간과 네트워크를 확인해 주세요.")
         }
 
         override fun onRenderProcessGone(
@@ -419,7 +420,7 @@ private fun createLoginWebView(
             detail: RenderProcessGoneDetail,
         ): Boolean {
             Log.w(TAG, "render process gone, crashed=${detail.didCrash()}")
-            onMainError("페이지가 종료됐어요. 다시 불러와 주세요")
+            onMainError("페이지가 종료됐어요. 다시 불러와 주세요.")
             return true
         }
     }
