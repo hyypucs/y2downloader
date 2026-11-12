@@ -132,9 +132,12 @@ class DownloadService : Service() {
             return
         }
         if (DownloadCenter.isCanceled(id)) return
-        if (StorageHelper.freeBytes(this) < 1_500_000_000L) {
+        // Pre-check only minimal working headroom here; the real
+        // guard runs inside the engine once the actual size is known
+        // (HLS peaks at ~3x the final mp4, a direct file at ~1x).
+        if (StorageHelper.freeBytes(this) < 512L * 1024 * 1024) {
             DownloadCenter.update(id) {
-                it.copy(phase = TaskPhase.FAILED, error = "저장 공간이 부족합니다 (1.5GB 이상 필요)")
+                it.copy(phase = TaskPhase.FAILED, error = "저장 공간이 부족합니다 (최소 512MB 필요)")
             }
             return
         }

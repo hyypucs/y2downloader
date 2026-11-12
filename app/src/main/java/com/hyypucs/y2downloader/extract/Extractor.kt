@@ -12,6 +12,7 @@ import com.hyypucs.y2downloader.core.CronetHttp
 import com.hyypucs.y2downloader.core.Http
 import com.hyypucs.y2downloader.core.StreamInfo
 import com.hyypucs.y2downloader.core.Titles
+import com.hyypucs.y2downloader.core.UrlPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -68,11 +69,43 @@ class Extractor(private val webViewProvider: () -> WebView?) {
     suspend fun extract(pageUrl: String, onPhase: (String) -> Unit): StreamInfo {
         chainTrace.clear()
         try {
-            return extractStages(pageUrl, onPhase)
+            // Second policy stage for the page URL: normalize() only
+            // checked syntax; a public DNS name can still resolve to
+            // a private address, so check resolution off the main
+            // thread before any fetching happens. Re-run the full
+            // policy here as well: a URL whose host cannot even be
+            // parsed must not slip past the DNS stage.
+            if (!UrlPolicy.isAllowed(pageUrl)) {
+                throw ExtractException("내부 네트워크 주소는 열 수 없습니다.")
+            }
+            val pageHost = runCatching { java.net.URI(pageUrl).host }.getOrNull()
+            if (pageHost == null ||
+                withContext(Dispatchers.IO) { UrlPolicy.resolvesToPrivate(pageHost) }
+            ) {
+                throw ExtractException("내부 네트워크 주소는 열 수 없습니다.")
+            }
+            return extractStages(pageUrl, onPhase).also { validateStreamUrl(it.streamUrl) }
         } catch (e: ExtractException) {
             val trace = chainTrace.toString()
             if (trace.isEmpty() || e.message?.contains(trace) == true) throw e
             throw ExtractException("${e.message}\n[세션 체인 진단] $trace")
+        }
+    }
+
+    /**
+     * Final gate for every captured stream URL (static markup, session
+     * chain, WebView sniff): it must pass the same URL policy as user
+     * input, and its host must not resolve into a private network —
+     * otherwise a malicious page could point the downloader at
+     * internal addresses (SSRF) through the injected hooks.
+     */
+    private suspend fun validateStreamUrl(streamUrl: String) {
+        val host = runCatching { java.net.URI(streamUrl).host }.getOrNull()
+        if (!UrlPolicy.isAllowed(streamUrl) ||
+            host == null ||
+            withContext(Dispatchers.IO) { UrlPolicy.resolvesToPrivate(host) }
+        ) {
+            throw ExtractException("허용되지 않는 스트림 주소입니다 (내부 네트워크 주소는 받을 수 없습니다).")
         }
     }
 
@@ -324,6 +357,26 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             .map { it.groupValues[1].replace(Regex("""<[^>]+>"""), "").trim() }
             .toList()
 
+    /** scheme://host[:port] of [url], or null when not a web URL. */
+    private fun originOf(url: String): String? = runCatching {
+        java.net.URI(url).let { u ->
+            val scheme = u.scheme?.lowercase()
+            val host = u.host?.lowercase()
+            if (scheme == null || host == null) {
+                null
+            } else {
+                // WebViewCompat matches origins in canonical form:
+                // lowercase, and no explicit default port.
+                val hostPart = if (host.contains(':')) "[$host]" else host
+                val port = u.port
+                val isDefaultPort = (scheme == "http" && port == 80) ||
+                    (scheme == "https" && port == 443)
+                "$scheme://$hostPart" +
+                    (if (port > 0 && !isDefaultPort) ":$port" else "")
+            }
+        }
+    }.getOrNull()
+
     // ---------------- WebView capture ----------------
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -391,13 +444,21 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         // exposed to page code beyond this one-way postMessage port.
         val injected = AtomicReference<String?>(null)
         val injectedVid = AtomicReference<String?>(null)
+        // Only the page's own origins may post captured URLs and
+        // receive the frame hook — setOf("*") let any ad iframe inject
+        // an arbitrary "stream" URL (including private-network ones).
+        val allowedOrigins = listOfNotNull(originOf(startUrl), originOf(pageUrl)).toSet()
         var scriptHandler: ScriptHandler? = null
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        if (allowedOrigins.isNotEmpty() &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+        ) {
             runCatching {
-                WebViewCompat.addWebMessageListener(webView, "y2post", setOf("*")) { _, message, _, _, _ ->
+                WebViewCompat.addWebMessageListener(webView, "y2post", allowedOrigins) { _, message, _, _, _ ->
                     val data = message.data ?: return@addWebMessageListener
                     val url = data.substringAfter(':', "")
-                    if (!url.startsWith("http") || isAdUrl(url)) return@addWebMessageListener
+                    if (!url.startsWith("http") || isAdUrl(url) || !UrlPolicy.isAllowed(url)) {
+                        return@addWebMessageListener
+                    }
                     // A <video> src can be an ad or a placeholder, so it
                     // is only a last-resort candidate (see poll loop);
                     // config / playlist reports win immediately.
@@ -409,9 +470,11 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                 }
             }
         }
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        if (allowedOrigins.isNotEmpty() &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        ) {
             scriptHandler = runCatching {
-                WebViewCompat.addDocumentStartJavaScript(webView, frameHookJs, setOf("*"))
+                WebViewCompat.addDocumentStartJavaScript(webView, frameHookJs, allowedOrigins)
             }.getOrNull()
         }
         webView.webViewClient = object : WebViewClient() {
@@ -424,7 +487,7 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
                 val url = request.url.toString()
                 val path = url.substringBefore('?').substringBefore('#')
-                if (manifestPath.containsMatchIn(path) && !isAdUrl(url)) {
+                if (manifestPath.containsMatchIn(path) && !isAdUrl(url) && UrlPolicy.isAllowed(url)) {
                     if (captured.get() == null) captured.set(url)
                 }
                 return null
@@ -533,15 +596,21 @@ class Extractor(private val webViewProvider: () -> WebView?) {
                             if (obj != null) {
                                 val cap = obj.optJSONArray("cap")
                                 if (cap != null && cap.length() > 0) {
-                                    stream = cap.optString(0).takeIf { it.isNotEmpty() && !isAdUrl(it) }
+                                    stream = cap.optString(0).takeIf {
+                                        it.isNotEmpty() && !isAdUrl(it) && UrlPolicy.isAllowed(it)
+                                    }
                                 }
                                 if (stream == null) {
                                     val cfg = obj.optString("cfg")
-                                    if (cfg.isNotEmpty() && !isAdUrl(cfg)) stream = cfg
+                                    if (cfg.isNotEmpty() && !isAdUrl(cfg) && UrlPolicy.isAllowed(cfg)) {
+                                        stream = cfg
+                                    }
                                 }
                                 if (stream == null) {
                                     val vid = obj.optString("vid")
-                                    if (vid.startsWith("http") && !isAdUrl(vid)) stream = vid
+                                    if (vid.startsWith("http") && !isAdUrl(vid) && UrlPolicy.isAllowed(vid)) {
+                                        stream = vid
+                                    }
                                 }
                                 // Some sites create the player iframe only
                                 // after a session handshake, and its config

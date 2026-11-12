@@ -33,8 +33,11 @@ import com.hyypucs.y2downloader.x.XLoginRequiredException
 import com.hyypucs.y2downloader.x.XSession
 import com.hyypucs.y2downloader.x.XUrls
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -85,6 +88,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val xExtractor = XExtractor()
     private val extractionJobs = mutableMapOf<String, Job>()
 
+    /**
+     * The UI has a single WebView, so WebView-based extractions run
+     * one at a time; without this, two tasks racing on the shared view
+     * overwrote each other's webViewClient/loadUrl and captured each
+     * other's streams.
+     */
+    private val extractionMutex = Mutex()
+
     init {
         // Chrome network stack for TLS-fingerprint-gated CDNs.
         CronetHttp.init(app)
@@ -92,6 +103,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // Restore a stored Telegram session, if any (no-op without keys).
         TelegramClient.init(app)
         refreshXLogin()
+        // Reclaim orphaned per-task work dirs left by crashes or
+        // force-quits (the service only deletes them on success).
+        viewModelScope.launch(Dispatchers.IO) {
+            val active = DownloadCenter.tasks.value.map { it.id }.toSet()
+            runCatching { StorageHelper.cleanupStaleWorkDirs(getApplication(), active) }
+        }
     }
 
     // ---------------- X session ----------------
@@ -455,8 +472,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         DownloadCenter.update(id) { it.copy(detail = phaseText) }
                     }
                 } else {
-                    extractor.extract(task.pageUrl) { phaseText ->
-                        DownloadCenter.update(id) { it.copy(detail = phaseText) }
+                    // Serialized on the single shared WebView; waiting
+                    // tasks say so instead of looking stuck.
+                    DownloadCenter.update(id) {
+                        it.copy(detail = "앞의 추출이 끝나면 시작합니다")
+                    }
+                    extractionMutex.withLock {
+                        // A task canceled while waiting must not start
+                        // extracting once it acquires the lock.
+                        if (DownloadCenter.isCanceled(id)) {
+                            throw CancellationException("canceled")
+                        }
+                        extractor.extract(task.pageUrl) { phaseText ->
+                            DownloadCenter.update(id) { it.copy(detail = phaseText) }
+                        }
                     }
                 }
                 if (DownloadCenter.isCanceled(id)) return@launch

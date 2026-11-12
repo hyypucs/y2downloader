@@ -2,14 +2,19 @@ package com.hyypucs.y2downloader.core
 
 import android.content.Context
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import org.chromium.net.CronetEngine
 import org.chromium.net.CronetException
 import org.chromium.net.UploadDataProviders
 import org.chromium.net.UrlRequest
 import org.chromium.net.UrlResponseInfo
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -101,7 +106,7 @@ object CronetHttp {
      * callers can treat it like the OkHttp path.
      */
     suspend fun get(url: String, headers: Map<String, String>): ByteArray {
-        val resp = execute("GET", url, headers, null)
+        val resp = executeWithTimeout("GET", url, headers, null)
         if (resp.status !in 200..299) throw HttpStatusException(resp.status)
         return resp.body
     }
@@ -118,17 +123,63 @@ object CronetHttp {
      * still throw.
      */
     suspend fun post(url: String, body: ByteArray, headers: Map<String, String>): Response =
-        execute("POST", url, headers, body)
+        executeWithTimeout("POST", url, headers, body)
+
+    /** Same ceiling as the OkHttp client (Http.kt: 120s read timeout). */
+    private const val TIMEOUT_MS = 120_000L
+
+    /**
+     * [execute] bounded by [TIMEOUT_MS]: a server that holds the
+     * connection open without answering would otherwise park the
+     * caller forever — and an HLS segment parked like that also keeps
+     * its semaphore permit, silently stalling the whole job. The
+     * timeout is mapped to plain [TimeoutException] (retryable by the
+     * engines' retry loops) because [TimeoutCancellationException] is
+     * a [CancellationException], which those loops rethrow. The
+     * request itself is still cancelled via invokeOnCancellation.
+     */
+    private suspend fun executeWithTimeout(
+        method: String,
+        url: String,
+        headers: Map<String, String>,
+        uploadBody: ByteArray?,
+        dest: File? = null,
+    ): Response = try {
+        withTimeout(TIMEOUT_MS) { execute(method, url, headers, uploadBody, dest) }
+    } catch (e: TimeoutCancellationException) {
+        throw TimeoutException("Cronet request timed out: $url")
+    }
+
+    /**
+     * GET [url] straight into [dest] without buffering the whole body
+     * in memory — the HLS segment path runs up to 10 of these at
+     * once, so large segments must stream to disk.
+     */
+    suspend fun getToFile(url: String, headers: Map<String, String>, dest: File) {
+        val resp = executeWithTimeout("GET", url, headers, null, dest)
+        if (resp.status !in 200..299) {
+            // execute() normally aborts a bad status in
+            // onResponseStarted before any body is written; if a
+            // status still slips through, the file must not survive.
+            runCatching { dest.delete() }
+            throw HttpStatusException(resp.status)
+        }
+    }
 
     private suspend fun execute(
         method: String,
         url: String,
         headers: Map<String, String>,
         uploadBody: ByteArray?,
+        dest: File? = null,
     ): Response {
         val eng = engine ?: throw IllegalStateException("Cronet not available")
         return suspendCancellableCoroutine { cont ->
             val out = ByteArrayOutputStream()
+            val fileOut = dest?.let { FileOutputStream(it) }
+            fun closeQuietly() {
+                runCatching { fileOut?.close() }
+            }
             val callback = object : UrlRequest.Callback() {
                 override fun onRedirectReceived(
                     request: UrlRequest,
@@ -139,6 +190,21 @@ object CronetHttp {
                 }
 
                 override fun onResponseStarted(request: UrlRequest, info: UrlResponseInfo) {
+                    // A file download accepts 2xx only (redirects are
+                    // followed before this point): abort before a
+                    // single body byte reaches disk, so an error page
+                    // can never pose as segment data in dest.
+                    if (dest != null && info.httpStatusCode !in 200..299) {
+                        closeQuietly()
+                        runCatching { dest.delete() }
+                        if (cont.isActive) {
+                            cont.resumeWithException(
+                                HttpStatusException(info.httpStatusCode),
+                            )
+                        }
+                        request.cancel()
+                        return
+                    }
                     request.read(ByteBuffer.allocateDirect(32 * 1024))
                 }
 
@@ -148,14 +214,23 @@ object CronetHttp {
                     byteBuffer: ByteBuffer,
                 ) {
                     byteBuffer.flip()
-                    val chunk = ByteArray(byteBuffer.remaining())
-                    byteBuffer.get(chunk)
-                    out.write(chunk)
+                    if (fileOut != null) {
+                        // channel.write may accept fewer bytes than
+                        // remain; drain the buffer before re-reading.
+                        while (byteBuffer.hasRemaining()) {
+                            fileOut.channel.write(byteBuffer)
+                        }
+                    } else {
+                        val chunk = ByteArray(byteBuffer.remaining())
+                        byteBuffer.get(chunk)
+                        out.write(chunk)
+                    }
                     byteBuffer.clear()
                     request.read(byteBuffer)
                 }
 
                 override fun onSucceeded(request: UrlRequest, info: UrlResponseInfo) {
+                    closeQuietly()
                     if (cont.isActive) {
                         cont.resume(
                             Response(info.httpStatusCode, info.allHeaders, out.toByteArray()),
@@ -168,10 +243,14 @@ object CronetHttp {
                     info: UrlResponseInfo?,
                     error: CronetException,
                 ) {
+                    closeQuietly()
+                    if (dest != null) runCatching { dest.delete() }
                     if (cont.isActive) cont.resumeWithException(error)
                 }
 
                 override fun onCanceled(request: UrlRequest, info: UrlResponseInfo?) {
+                    closeQuietly()
+                    if (dest != null) runCatching { dest.delete() }
                     if (cont.isActive) {
                         cont.resumeWithException(CancellationException("cronet canceled"))
                     }

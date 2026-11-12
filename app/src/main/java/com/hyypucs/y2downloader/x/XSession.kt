@@ -41,8 +41,9 @@ object XSession {
 
     /**
      * Log out of X only: expire the known X session cookies on the X
-     * domains and drop session cookies. Other sites' cookies (the
-     * video pages the extractor signs into) are left alone.
+     * domains. Other sites' cookies (the video pages the extractor
+     * signs into) are left alone — the previous global
+     * removeSessionCookies(null) wiped those sessions too.
      */
     fun logout() {
         val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
@@ -71,7 +72,6 @@ object XSession {
                 )
             }
         }
-        cm.removeSessionCookies(null)
         cm.flush()
     }
 }

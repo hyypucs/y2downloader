@@ -19,6 +19,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import com.hyypucs.y2downloader.BuildConfig
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -262,7 +263,12 @@ private fun createLoginWebView(
     onPageFinished: (String) -> Unit,
     onMainError: (String) -> Unit,
 ): WebView {
-    WebView.setWebContentsDebuggingEnabled(true)
+    // Login credentials and session cookies pass through this WebView,
+    // so content debugging (chrome://inspect exposure of every WebView
+    // in the app) stays off in release builds.
+    if (BuildConfig.DEBUG) {
+        WebView.setWebContentsDebuggingEnabled(true)
+    }
     val wv = WebView(ctx)
     wv.applyLoginSettings(ctx)
     wv.webChromeClient = object : WebChromeClient() {
