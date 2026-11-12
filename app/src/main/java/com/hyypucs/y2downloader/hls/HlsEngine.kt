@@ -309,11 +309,15 @@ object HlsEngine {
         // Storage guard on the real need, not a fixed floor: segments,
         // the concatenated .ts files and output.mp4 coexist, so peak
         // usage is ~3x the estimated final size, plus headroom.
+        // Segments already on disk from a resumed run count toward
+        // that peak, so only the shortfall is still needed.
         val estimatedTotal = estimator.currentEstimate()
         if (estimatedTotal > 0) {
             val free = android.os.StatFs(workDir.absolutePath).availableBytes
-            val needed = estimatedTotal * 3 + 256L * 1024 * 1024
-            if (free < needed) {
+            val alreadyOnDisk = workDir.walkTopDown()
+                .filter { it.isFile }.sumOf { it.length() }
+            val needed = estimatedTotal * 3 + 256L * 1024 * 1024 - alreadyOnDisk
+            if (needed > 0 && free < needed) {
                 throw HlsException(
                     "저장 공간이 부족합니다 (약 %.1fGB 필요)".format(needed / 1e9),
                 )

@@ -157,7 +157,13 @@ object CronetHttp {
      */
     suspend fun getToFile(url: String, headers: Map<String, String>, dest: File) {
         val resp = executeWithTimeout("GET", url, headers, null, dest)
-        if (resp.status !in 200..299) throw HttpStatusException(resp.status)
+        if (resp.status !in 200..299) {
+            // execute() normally aborts a bad status in
+            // onResponseStarted before any body is written; if a
+            // status still slips through, the file must not survive.
+            runCatching { dest.delete() }
+            throw HttpStatusException(resp.status)
+        }
     }
 
     private suspend fun execute(
@@ -184,6 +190,21 @@ object CronetHttp {
                 }
 
                 override fun onResponseStarted(request: UrlRequest, info: UrlResponseInfo) {
+                    // A file download accepts 2xx only (redirects are
+                    // followed before this point): abort before a
+                    // single body byte reaches disk, so an error page
+                    // can never pose as segment data in dest.
+                    if (dest != null && info.httpStatusCode !in 200..299) {
+                        closeQuietly()
+                        runCatching { dest.delete() }
+                        if (cont.isActive) {
+                            cont.resumeWithException(
+                                HttpStatusException(info.httpStatusCode),
+                            )
+                        }
+                        request.cancel()
+                        return
+                    }
                     request.read(ByteBuffer.allocateDirect(32 * 1024))
                 }
 
@@ -228,6 +249,8 @@ object CronetHttp {
                 }
 
                 override fun onCanceled(request: UrlRequest, info: UrlResponseInfo?) {
+                    closeQuietly()
+                    if (dest != null) runCatching { dest.delete() }
                     if (cont.isActive) {
                         cont.resumeWithException(CancellationException("cronet canceled"))
                     }

@@ -24,9 +24,41 @@ object UrlPolicy {
         val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
         val scheme = uri.scheme?.lowercase() ?: return false
         if (scheme != "http" && scheme != "https") return false
+        // Credentials in the authority are a parser-confusion risk
+        // (which host does the loader really talk to?) and no page
+        // this app opens needs them.
+        if (uri.rawUserInfo != null) return false
         val host = uri.host ?: return false
         if (privateHostRegex.matches(host)) return false
+        if (isNonStandardIpLiteral(host)) return false
         return true
+    }
+
+    /**
+     * Hosts written as numbers but not as a canonical dotted-quad
+     * IPv4 — 127.1, 2130706433, 0x7f000001, 0177.0.0.1 (leading-zero
+     * octets) — are still parsed as IP addresses by
+     * inet_aton/getaddrinfo even though they slip past
+     * [privateHostRegex]; no real site uses them, so refuse them
+     * outright. IPv6 literals get the same treatment for the forms a
+     * regex cannot spell: the unspecified address, the expanded
+     * loopback, and IPv4-mapped forms (judged by the embedded IPv4).
+     */
+    private fun isNonStandardIpLiteral(host: String): Boolean {
+        val h = host.removeSurrounding("[", "]").substringBefore('%').lowercase()
+        if (h.contains(':')) {
+            if (h == "::" || h == "0:0:0:0:0:0:0:1") return true
+            val mapped = h.removePrefix("::ffff:")
+            if (mapped != h) return privateHostRegex.matches(mapped)
+            return false
+        }
+        if (h.startsWith("0x")) return true
+        val numericOnly = h.isNotEmpty() && h.all { it.isDigit() || it == '.' }
+        if (numericOnly) {
+            if (!Regex("""\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}""").matches(h)) return true
+            if (h.split('.').any { it.length > 1 && it.startsWith('0') }) return true
+        }
+        return false
     }
 
     /**
@@ -40,10 +72,36 @@ object UrlPolicy {
     fun resolvesToPrivate(host: String): Boolean = try {
         java.net.InetAddress.getAllByName(host).any {
             it.isSiteLocalAddress || it.isLoopbackAddress ||
-                it.isLinkLocalAddress || it.isAnyLocalAddress
+                it.isLinkLocalAddress || it.isAnyLocalAddress ||
+                isReservedRange(it.address)
         }
     } catch (e: Exception) {
         true
+    }
+
+    private fun isPrivateV4(b: ByteArray, off: Int): Boolean {
+        val a = b[off].toInt() and 0xFF
+        val c = b[off + 1].toInt() and 0xFF
+        return a == 10 || a == 127 || a == 0 ||
+            (a == 172 && c in 16..31) ||
+            (a == 192 && c == 168) ||
+            (a == 169 && c == 254) ||
+            (a == 100 && c in 64..127)
+    }
+
+    /**
+     * Ranges the InetAddress site-local flags do not cover: CGNAT
+     * 100.64.0.0/10 and 0.0.0.0/8 on the IPv4 side, ULA fc00::/7, and
+     * IPv4-mapped IPv6 addresses (judged by the embedded IPv4 bytes).
+     */
+    private fun isReservedRange(bytes: ByteArray): Boolean = when (bytes.size) {
+        4 -> isPrivateV4(bytes, 0)
+        16 -> (bytes[0].toInt() and 0xFE) == 0xFC ||
+            ((0..9).all { bytes[it] == 0.toByte() } &&
+                (bytes[10].toInt() and 0xFF) == 0xFF &&
+                (bytes[11].toInt() and 0xFF) == 0xFF &&
+                isPrivateV4(bytes, 12))
+        else -> false
     }
 
     /**

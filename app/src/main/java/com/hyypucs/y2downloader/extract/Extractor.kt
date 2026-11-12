@@ -72,9 +72,14 @@ class Extractor(private val webViewProvider: () -> WebView?) {
             // Second policy stage for the page URL: normalize() only
             // checked syntax; a public DNS name can still resolve to
             // a private address, so check resolution off the main
-            // thread before any fetching happens.
+            // thread before any fetching happens. Re-run the full
+            // policy here as well: a URL whose host cannot even be
+            // parsed must not slip past the DNS stage.
+            if (!UrlPolicy.isAllowed(pageUrl)) {
+                throw ExtractException("내부 네트워크 주소는 열 수 없습니다.")
+            }
             val pageHost = runCatching { java.net.URI(pageUrl).host }.getOrNull()
-            if (pageHost != null &&
+            if (pageHost == null ||
                 withContext(Dispatchers.IO) { UrlPolicy.resolvesToPrivate(pageHost) }
             ) {
                 throw ExtractException("내부 네트워크 주소는 열 수 없습니다.")
@@ -355,10 +360,19 @@ class Extractor(private val webViewProvider: () -> WebView?) {
     /** scheme://host[:port] of [url], or null when not a web URL. */
     private fun originOf(url: String): String? = runCatching {
         java.net.URI(url).let { u ->
-            if (u.scheme == null || u.host == null) {
+            val scheme = u.scheme?.lowercase()
+            val host = u.host?.lowercase()
+            if (scheme == null || host == null) {
                 null
             } else {
-                "${u.scheme}://${u.host}" + (if (u.port > 0) ":${u.port}" else "")
+                // WebViewCompat matches origins in canonical form:
+                // lowercase, and no explicit default port.
+                val hostPart = if (host.contains(':')) "[$host]" else host
+                val port = u.port
+                val isDefaultPort = (scheme == "http" && port == 80) ||
+                    (scheme == "https" && port == 443)
+                "$scheme://$hostPart" +
+                    (if (port > 0 && !isDefaultPort) ":$port" else "")
             }
         }
     }.getOrNull()
@@ -433,7 +447,7 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         // Only the page's own origins may post captured URLs and
         // receive the frame hook — setOf("*") let any ad iframe inject
         // an arbitrary "stream" URL (including private-network ones).
-        val allowedOrigins = setOfNotNull(originOf(startUrl), originOf(pageUrl))
+        val allowedOrigins = listOfNotNull(originOf(startUrl), originOf(pageUrl)).toSet()
         var scriptHandler: ScriptHandler? = null
         if (allowedOrigins.isNotEmpty() &&
             WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)

@@ -72,6 +72,10 @@ android {
 
     buildFeatures {
         compose = true
+        // XLoginScreen gates WebView content debugging on
+        // BuildConfig.DEBUG; AGP 8 does not generate BuildConfig
+        // unless this is explicitly on.
+        buildConfig = true
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

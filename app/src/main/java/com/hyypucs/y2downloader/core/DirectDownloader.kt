@@ -36,6 +36,15 @@ object DirectDownloader {
                 if (resumeFrom > 0) header("Range", "bytes=$resumeFrom-")
             }.build()
             Http.client.newCall(request).execute().use { resp ->
+                if (resumeFrom > 0 && resp.code == 416) {
+                    // The saved .part already reaches the end the
+                    // server knows (a previous run fetched it whole
+                    // but died before the rename). Keeping it would
+                    // fail every retry the same way, so drop it; the
+                    // next attempt starts clean.
+                    part.delete()
+                    throw HlsException("이어받을 구간이 없어 처음부터 다시 받아야 합니다")
+                }
                 if (!resp.isSuccessful) {
                     throw HlsException("파일을 열 수 없습니다 (HTTP ${resp.code})")
                 }
@@ -45,11 +54,20 @@ object DirectDownloader {
                     part.delete()
                 }
                 val body = resp.body ?: throw HlsException("빈 응답이 왔습니다")
-                val total = if (appending) resumeFrom + body.contentLength()
-                else body.contentLength()
-                // Storage guard: a single copy of the file plus headroom.
-                if (total > 0) {
-                    val needed = total + 256L * 1024 * 1024
+                val len = body.contentLength()
+                // A 206 without Content-Length (chunked) has no known
+                // total; progress then reports bytes only.
+                val total = when {
+                    appending && len >= 0 -> resumeFrom + len
+                    appending -> -1L
+                    else -> len
+                }
+                // Storage guard on the bytes still to be written: the
+                // resumed prefix already occupies its share of disk,
+                // so it must not be charged against free space again.
+                val remaining = if (appending) len else total
+                if (remaining > 0) {
+                    val needed = remaining + 256L * 1024 * 1024
                     val free = android.os.StatFs(workDir.absolutePath).availableBytes
                     if (free < needed) {
                         throw HlsException(

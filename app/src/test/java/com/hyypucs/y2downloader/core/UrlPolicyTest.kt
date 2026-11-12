@@ -28,6 +28,13 @@ class UrlPolicyTest {
             "http://169.254.169.254/latest/meta-data", "http://169.254.0.1/",
             "http://100.64.0.1/", "http://100.127.255.254/",
             "http://[::1]/",
+            // Non-standard IP spellings inet_aton still parses, the
+            // unspecified address, IPv4-mapped IPv6, and any URL with
+            // credentials in the authority.
+            "http://127.1/", "http://2130706433/", "http://0x7f000001/",
+            "http://0177.0.0.1/", "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://user@example.com/watch", "http://user:pass@example.com/",
         )
         for (u in denied) assertFalse("expected denied: $u", UrlPolicy.isAllowed(u))
         val allowed = listOf(
