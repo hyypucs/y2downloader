@@ -109,7 +109,7 @@ fun HistoryScreen(vm: MainViewModel, onBack: () -> Unit) {
                 }
                 item {
                     Text(
-                        text = "다운로드 기록은 최신 5,000건까지만 보관되고 오래된 기록부터 지워져요. 기록이 지워져도 기기에 저장된 파일은 그대로 남아 있어요.",
+                        text = "다운로드 기록은 최신 1,000건까지만 보관되고 오래된 기록부터 지워져요. 기록이 지워져도 기기에 저장된 파일은 그대로 남아 있어요.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

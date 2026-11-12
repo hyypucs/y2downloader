@@ -43,7 +43,7 @@ object HistoryStore {
      * Without a cap the table — and the in-memory copy [refreshLocked]
      * loads in full — grows with every download, forever.
      */
-    private const val MAX_ENTRIES = 5000
+    private const val MAX_ENTRIES = 1000
 
     /** HistoryEntry.source values. */
     const val SOURCE_WEB = "web"
