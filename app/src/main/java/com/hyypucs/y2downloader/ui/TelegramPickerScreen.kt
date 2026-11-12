@@ -1,7 +1,7 @@
 package com.hyypucs.y2downloader.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -35,6 +35,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,6 +89,15 @@ fun TelegramPickerScreen(vm: MainViewModel, onBack: () -> Unit) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.error,
                     )
+                    Text(
+                        "링크가 올바른지 확인한 뒤 다시 열어 주세요.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = onBack,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("닫기") }
                 }
                 is TelegramPickerUi.Ready -> {
                     val info = state.info
@@ -189,9 +199,16 @@ private fun AttachmentCard(
     onToggle: () -> Unit,
 ) {
     Card(
+        // One toggleable node for the whole card: a clickable card
+        // around a live Checkbox gives TalkBack two stops and can
+        // double-fire the toggle.
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onToggle() },
+            .toggleable(
+                value = selected,
+                role = Role.Checkbox,
+                onValueChange = { onToggle() },
+            ),
         shape = RoundedCornerShape(16.dp),
     ) {
         Row(
@@ -199,7 +216,7 @@ private fun AttachmentCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Checkbox(checked = selected, onCheckedChange = { onToggle() })
+            Checkbox(checked = selected, onCheckedChange = null)
             Column(modifier = Modifier.weight(1f)) {
                 Text(att.kindLabel, style = MaterialTheme.typography.labelMedium)
                 Text(

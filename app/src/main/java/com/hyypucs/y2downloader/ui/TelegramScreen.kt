@@ -1,6 +1,9 @@
 package com.hyypucs.y2downloader.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.widget.Toast
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
@@ -11,9 +14,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -34,6 +40,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -155,6 +165,17 @@ fun TelegramScreen(
                             },
                             modifier = Modifier.fillMaxWidth().height(52.dp),
                         ) { Text("텔레그램 앱에서 열기") }
+                        TextButton(onClick = {
+                            // Fallback when no Telegram app answers the
+                            // deep link: hand the link over manually.
+                            runCatching {
+                                context.getSystemService(ClipboardManager::class.java)
+                                    ?.setPrimaryClip(
+                                        ClipData.newPlainText("telegram login", state.link),
+                                    )
+                                Toast.makeText(context, "링크를 복사했어요", Toast.LENGTH_SHORT).show()
+                            }
+                        }) { Text("링크 복사") }
                     }
                     is TelegramClient.AuthState.WaitRegistration -> {
                         Text(
@@ -242,12 +263,20 @@ private fun ApiKeyForm(vm: MainViewModel, canCancel: Boolean, onDone: () -> Unit
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+    val focusManager = LocalFocusManager.current
+    val finish = onDone
     OutlinedTextField(
         value = apiId,
         onValueChange = { apiId = it.filter { ch -> ch.isDigit() } },
         modifier = Modifier.fillMaxWidth(),
         label = { Text("api_id") },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Number,
+            imeAction = ImeAction.Next,
+        ),
+        keyboardActions = KeyboardActions(
+            onNext = { focusManager.moveFocus(FocusDirection.Down) },
+        ),
         singleLine = true,
     )
     OutlinedTextField(
@@ -255,6 +284,13 @@ private fun ApiKeyForm(vm: MainViewModel, canCancel: Boolean, onDone: () -> Unit
         onValueChange = { apiHash = it },
         modifier = Modifier.fillMaxWidth(),
         label = { Text("api_hash") },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = {
+            if (apiId.isNotBlank() && apiHash.isNotBlank()) {
+                vm.tgSaveKeys(apiId, apiHash)
+                finish()
+            }
+        }),
         singleLine = true,
     )
     Button(
@@ -285,7 +321,14 @@ private fun PhoneStep(vm: MainViewModel) {
         onValueChange = { phone = it },
         modifier = Modifier.fillMaxWidth(),
         label = { Text("전화번호") },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Phone,
+            imeAction = ImeAction.Done,
+        ),
+        keyboardActions = KeyboardActions(onDone = {
+            if (phone.isNotBlank() && !vm.tgBusy) vm.tgSubmitPhone(phone)
+        }),
+        enabled = !vm.tgBusy,
         singleLine = true,
     )
     Button(
@@ -310,7 +353,14 @@ private fun CodeStep(vm: MainViewModel, phoneNumber: String) {
         onValueChange = { code = it.filter { ch -> ch.isDigit() } },
         modifier = Modifier.fillMaxWidth(),
         label = { Text("인증코드") },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Number,
+            imeAction = ImeAction.Done,
+        ),
+        keyboardActions = KeyboardActions(onDone = {
+            if (code.isNotBlank() && !vm.tgBusy) vm.tgSubmitCode(code)
+        }),
+        enabled = !vm.tgBusy,
         singleLine = true,
     )
     Button(
@@ -323,6 +373,7 @@ private fun CodeStep(vm: MainViewModel, phoneNumber: String) {
 @Composable
 private fun PasswordStep(vm: MainViewModel, hint: String) {
     var password by rememberSaveable { mutableStateOf("") }
+    var passwordVisible by rememberSaveable { mutableStateOf(false) }
     Text("2단계 인증 비밀번호", style = MaterialTheme.typography.titleMedium)
     if (hint.isNotEmpty()) {
         Text(
@@ -336,8 +387,27 @@ private fun PasswordStep(vm: MainViewModel, hint: String) {
         onValueChange = { password = it },
         modifier = Modifier.fillMaxWidth(),
         label = { Text("비밀번호") },
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        visualTransformation = if (passwordVisible) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation()
+        },
+        trailingIcon = {
+            IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                Icon(
+                    if (passwordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                    contentDescription = if (passwordVisible) "비밀번호 숨기기" else "비밀번호 보기",
+                )
+            }
+        },
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            imeAction = ImeAction.Done,
+        ),
+        keyboardActions = KeyboardActions(onDone = {
+            if (password.isNotEmpty() && !vm.tgBusy) vm.tgSubmitPassword(password)
+        }),
+        enabled = !vm.tgBusy,
         singleLine = true,
     )
     Button(

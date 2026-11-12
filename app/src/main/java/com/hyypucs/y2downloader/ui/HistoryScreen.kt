@@ -23,6 +23,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -88,10 +89,10 @@ fun HistoryScreen(vm: MainViewModel, onBack: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Text(
-                    "아직 다운로드한 영상이 없어요",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                EmptyState(
+                    icon = Icons.Filled.History,
+                    title = "아직 다운로드한 영상이 없어요",
+                    subtitle = "메인 화면에서 링크를 붙여넣어 다운로드하면 여기에 기록이 남아요",
                 )
             }
         } else {
@@ -176,7 +177,9 @@ private fun HistoryCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = {
+                TextButton(
+                    enabled = fileExists != false,
+                    onClick = {
                     if (fileExists == false) {
                         fileMissing()
                     } else {
@@ -192,7 +195,9 @@ private fun HistoryCard(
                     Spacer(Modifier.width(4.dp))
                     Text("열기")
                 }
-                TextButton(onClick = {
+                TextButton(
+                    enabled = fileExists != false,
+                    onClick = {
                     if (fileExists == false) {
                         fileMissing()
                     } else {
