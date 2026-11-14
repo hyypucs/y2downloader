@@ -322,12 +322,20 @@ class Extractor(private val webViewProvider: () -> WebView?) {
         val src = cfg.optString("src")
         if (src.isEmpty()) return null to signed
         traceStep("TVP_CONFIG 확보")
+        // TrafficGuard v3 requires a valid 8-24 char alphanumeric `sid` on c.html/keys
+        val finalSrc = if (src.contains("/c.html") && !src.contains("sid=")) {
+            val sid = (System.currentTimeMillis().toString(36) +
+                java.util.UUID.randomUUID().toString().replace("-", "")).take(20)
+            src + (if (src.contains('?')) "&" else "?") + "sid=" + sid
+        } else {
+            src
+        }
         // The stream is fetched with the player origin as Referer
         // (the web service does the same): the playlist CDN checks
         // it against the player, not against the page.
         return StreamInfo(
-            src, "", "$playerOrigin/", sessionCookie, Http.BROWSER_UA,
-            src.substringBefore('?').endsWith(".mpd", true), "session",
+            finalSrc, "", "$playerOrigin/", sessionCookie, Http.BROWSER_UA,
+            finalSrc.substringBefore('?').endsWith(".mpd", true), "session",
         ) to null
     }
 
