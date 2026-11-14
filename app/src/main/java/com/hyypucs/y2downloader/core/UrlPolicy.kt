@@ -70,14 +70,22 @@ object UrlPolicy {
      * main thread (callers wrap it in Dispatchers.IO).
      */
     fun resolvesToPrivate(host: String): Boolean = try {
-        java.net.InetAddress.getAllByName(host).any {
-            it.isSiteLocalAddress || it.isLoopbackAddress ||
-                it.isLinkLocalAddress || it.isAnyLocalAddress ||
-                isReservedRange(it.address)
-        }
+        java.net.InetAddress.getAllByName(host).any { isPrivateAddress(it) }
     } catch (e: Exception) {
         true
     }
+
+    /**
+     * True for a private, loopback, link-local, unspecified or
+     * reserved address. Used on resolved hosts and on the address an
+     * HTTP connection actually reached (see [Http.client]), which
+     * also covers redirects and DNS answers that change between the
+     * check and the fetch.
+     */
+    fun isPrivateAddress(addr: java.net.InetAddress): Boolean =
+        addr.isSiteLocalAddress || addr.isLoopbackAddress ||
+            addr.isLinkLocalAddress || addr.isAnyLocalAddress ||
+            isReservedRange(addr.address)
 
     private fun isPrivateV4(b: ByteArray, off: Int): Boolean {
         val a = b[off].toInt() and 0xFF
