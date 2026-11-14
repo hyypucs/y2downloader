@@ -75,8 +75,56 @@ class DownloadService : Service() {
                 synchronized(queue) { queue.removeAll { it == id } }
                 DownloadCenter.requestCancel(id)
             }
+            else -> {
+                // No action (e.g. a restart after the process was
+                // killed): the queue and stream contexts lived in
+                // memory and are gone, so there is nothing to run.
+                // Stop instead of lingering as an idle service.
+                if (worker?.isActive != true) stopSelf(startId)
+            }
         }
-        return START_STICKY
+        // Tasks live in memory only (DownloadCenter), so a system
+        // restart of this service could never resume them. Do not ask
+        // for one: a killed process leaves the failed work dirs on
+        // disk, and the user's retry resumes from those segments.
+        return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15 caps dataSync foreground services at 6 hours per
+     * day. When the cap is hit the system calls this and expects
+     * the service to stop within seconds, or the app is crashed.
+     * Fail the running and queued tasks (their segments stay on disk
+     * so a later retry resumes) and stop.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout()
+    }
+
+    @Deprecated("Android 14 variant; Android 15 calls the two-argument overload")
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout()
+    }
+
+    private fun handleForegroundTimeout() {
+        val pending = synchronized(queue) {
+            val ids = queue.toList()
+            queue.clear()
+            ids
+        } + synchronized(processing) { processing.toList() }
+        for (id in pending) {
+            DownloadCenter.update(id) {
+                if (it.isActive) it.copy(
+                    phase = TaskPhase.FAILED,
+                    error = "시스템 백그라운드 시간 제한에 걸려 중단됐습니다. 다시 시도하면 이어받습니다.",
+                    speedBps = 0.0,
+                ) else it
+            }
+        }
+        worker?.cancel()
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun ensureWorker() {
@@ -93,6 +141,10 @@ class DownloadService : Service() {
                     // each other's segment files.
                     val first = synchronized(processing) { processing.add(id) }
                     if (!first) continue
+                    // Renew the wake lock per task: a single 3-hour
+                    // lock taken when the worker started would lapse
+                    // midway through a long queue.
+                    renewWakeLock()
                     try {
                         runTask(id)
                     } finally {
@@ -517,6 +569,11 @@ class DownloadService : Service() {
         val pm = getSystemService(PowerManager::class.java)
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "y2downloader:download")
             .apply { acquire(3 * 60 * 60 * 1000L) }
+    }
+
+    private fun renewWakeLock() {
+        releaseWakeLock()
+        acquireWakeLock()
     }
 
     private fun releaseWakeLock() {
