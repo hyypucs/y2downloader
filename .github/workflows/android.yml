@@ -1,9 +1,9 @@
 name: Android CI
 
+# 자동 실행 안 함: 무료 Actions 시간을 아끼기 위해 push/PR 트리거를 뺐다.
+# 필요할 때만 GitHub의 Actions 탭에서 수동 실행(Run workflow)한다.
 on:
-  push:
-    branches: [ main ]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
